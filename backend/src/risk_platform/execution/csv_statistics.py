@@ -18,6 +18,7 @@ from risk_platform.execution.contracts import (
     ExecutionError, TaskExecutionResult,
 )
 from risk_platform.workflow.runtime import InvestigationAccessError
+from risk_platform.workflow.contracts import CapabilityType
 
 RULES_VERSION = "csv-statistics/v1"
 MISSING_MARKERS = frozenset(("", "na", "nan", "null", "none"))
@@ -170,7 +171,7 @@ async def sample_statistics(config: RunnableConfig, **arguments):
         error = ExecutionError(category="DEPENDENCY", code="CSV_TIMEOUT",
             message="CSV 统计超时，未返回部分结果", retryable=True)
     return TaskExecutionResult(execution_id="exec-" + uuid4().hex, task_id=task.task_id,
-        capability=task.capability, tool_name=CsvStatisticsTool.name, result_version="1",
+        capability=CapabilityType.COMPUTATION, tool_name=CsvStatisticsTool.name, result_version="1",
         status="FAILED" if error else "SUCCEEDED", started_at=started,
         completed_at=datetime.now(timezone.utc), payload=payload.model_dump(mode="json") if payload else None,
         error=error)

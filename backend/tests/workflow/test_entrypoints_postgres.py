@@ -2,8 +2,8 @@ import asyncio
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
-from test_ledger_postgres import database, pytestmark
-from test_recovery_postgres import Agent, resources, retrieval
+from postgres_support import database, pytestmark
+from workflow_runner_support import Agent, resources, retrieval
 from risk_platform.entrypoints import EntryServices, AlertRequest
 from risk_platform.conversations.contracts import ChatRequest, ChatDraft
 from risk_platform.conversations.models import ChatTurnRow

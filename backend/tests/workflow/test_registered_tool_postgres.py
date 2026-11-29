@@ -22,8 +22,8 @@ from risk_platform.workflow.persistence.contracts import InvestigationRecord, Ro
 from risk_platform.workflow.persistence.models import ResultRow, OperationRow
 from risk_platform.workflow.access import load_runtime_context
 from risk_platform.workflow.runtime import InvestigationAction
-from test_ledger_postgres import database
-from test_recovery_postgres import resources
+from postgres_support import database
+from workflow_runner_support import resources
 from workflow_test_helpers import run_phase
 
 
@@ -132,7 +132,7 @@ def test_numeric_tool_uses_same_execution_and_observation_nodes(monkeypatch):
 @pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires isolated PostgreSQL schemas")
 def test_mixed_registry_can_choose_existing_knowledge_tool_and_recover(database, monkeypatch):
     from dataclasses import replace
-    from test_recovery_postgres import Agent as KnowledgeAgent, seed, context, retrieval
+    from workflow_runner_support import Agent as KnowledgeAgent, seed, context, retrieval
     events = []
     install(monkeypatch, events, capability=CapabilityType.KNOWLEDGE_RETRIEVAL)
     agent = KnowledgeAgent()
@@ -189,7 +189,7 @@ def test_numeric_tool_persists_and_reopens_without_execution(database, monkeypat
 def test_observation_drives_successor_and_recovers_transition(database, monkeypatch, interrupt_transition):
     from risk_platform.workflow import planning
     from risk_platform.workflow.persistence.models import RoundProgressionRow, RoundRow
-    from test_recovery_postgres import ProcessLost
+    from workflow_runner_support import ProcessLost
     events = []
     install(monkeypatch, events)
     source = InitialPlanningInput(user_query=UserQuery(query="Read numeric result", model_id="M"), available_capabilities=["COMPUTATION"])

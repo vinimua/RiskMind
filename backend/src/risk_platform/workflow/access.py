@@ -9,10 +9,11 @@ from risk_platform.workflow.runtime import (
     InvestigationAccessError, InvestigationAction, InvestigationRuntimeContext, check_runtime,
 )
 from risk_platform.workflow.persistence import repository as ledger
-from risk_platform.workflow.persistence.business_inputs import AttemptAttribution, BusinessOperationInput, ToolOperationInput, ToolAttemptAttribution, business_projection
+from risk_platform.workflow.persistence.business_inputs import ToolAttemptAttribution, AgentOperationInput
 from risk_platform.workflow.persistence.contracts import (
-    CommittedArtifact, InvestigationRecord, OperationType, RoundRecord, canonical_json, input_digest,
+    InvestigationRecord, OperationType, RoundRecord, canonical_json, input_digest,
 )
+from risk_platform.workflow.persistence.recovery_contracts import AgentArtifact
 from risk_platform.workflow.persistence.models import InvestigationRow, OperationRow, RoundRow
 
 
@@ -25,16 +26,8 @@ class AttemptFact:
     started_at: datetime
     ended_at: datetime | None
     actor_id: str | None
-    attribution: AttemptAttribution | None
-    artifact: CommittedArtifact | None
-    # None 明确表示旧数据没有独立尝试归因，不能拿 Operation actor 补写。
-
-
-@dataclass(frozen=True)
-class AttemptReceipt:
-    attempt_id: str
-    status: str
-    actor_id: str | None
+    attribution: ToolAttemptAttribution
+    artifact: AgentArtifact | None
 
 
 async def load_runtime_context(session, *, investigation_id, round_id, actor_id, tools=(),
@@ -73,12 +66,6 @@ async def _bound_context(session, context, action):
 # 已配置工具的身份、资源归属是否正确（不要求存在知识绑定）
 
 
-async def _knowledge_bound_context(session, context, action):
-    """当前知识账本专用适配，不再由通用资源授权隐式要求知识工具。"""
-    await _bound_context(session, context, action)
-    return knowledge_execution(context, action)
-
-
 def _belongs(value, context):
     if (value.investigation_id, value.round_id) != (context.investigation.investigation_id, context.round.round_id):
         raise InvestigationAccessError("不能跨调查或轮次访问操作")
@@ -107,11 +94,6 @@ def _check_execution(result, trusted):
 
 
 def _check_registered_result(result, context):
-    if result.tool_name in (None, "knowledge_search"):
-        if result.payload is None:
-            return  # 请求形成失败，没有工具数据可泄露；操作归属仍由调用方核验。
-        _check_execution(result, knowledge_execution(context, InvestigationAction.READ))
-        return
     from risk_platform.execution.tools import tool_definition
     definition = tool_definition(result.tool_name)
     if not any(binding.name == result.tool_name for binding in context.tools):
@@ -123,6 +105,17 @@ def _check_registered_result(result, context):
 async def _check_registered_operation(session, value, context):
     from risk_platform.execution.tools import tool_definition
     _belongs(value, context)
+    inherited_results = {}
+    if value.task_id is not None:
+        from risk_platform.workflow.persistence.contracts import AcceptedPlan
+        from risk_platform.workflow.persistence.models import AcceptedPlanRow
+        plan = ledger._read(await session.get(AcceptedPlanRow, value.plan_id), AcceptedPlan)
+        task = next(t for t in plan.plan.tasks if t.task_id == value.task_id)
+        if task.resume_from:
+            from risk_platform.workflow.subagent_history import authorize_history
+            history, results, _ = await authorize_history(session, task, runtime=context)
+            allowed = set(history[-1][2].execution_refs)
+            inherited_results = {result.execution_id: result for result in results if result.execution_id in allowed}
     for name, recorded in value.tool_limits.items():
         definition = tool_definition(name)
         if value.capability is not None and definition.capability != value.capability:
@@ -137,108 +130,33 @@ async def _check_registered_operation(session, value, context):
     if value.operation_type == OperationType.OBSERVATION:
         for result in await ledger._observation_results(session, value):
             _check_registered_result(result, context)
+    if value.operation_type == OperationType.AGENT_CONTEXT:
+        for result in await ledger.task_execution_results(session, value, inherited_results=inherited_results):
+            if result.execution_id not in inherited_results:
+                _check_registered_result(result, context)
 
 
-async def _check_business(session, value, trusted, *, continuing):
-    if value.operation_type == OperationType.KNOWLEDGE_EXECUTION:
-        if trusted.index_profile != value.index_profile or value.candidate_request.top_k > trusted.max_top_k:
-            raise InvestigationAccessError("业务执行 profile 或数量超出本次范围")
-        # 确定的候选 + 稳定业务 scope，可在调用前证明生效范围；不查路由或执行检索。
-        filters = value.candidate_request.filters.model_dump()
-        for key in ("model_id", "document_id", "document_version"):
-            fixed = getattr(value.scope, key)
-            if fixed is not None:
-                if filters[key] is not None and filters[key] != fixed:
-                    raise ledger.LedgerConflictError("候选请求与稳定业务范围冲突")
-                filters[key] = fixed
-        if value.scope.document_types:
-            if filters["document_types"] and not set(filters["document_types"]) <= set(value.scope.document_types):
-                raise ledger.LedgerConflictError("候选请求超出稳定类型范围")
-            filters["document_types"] = filters["document_types"] or value.scope.document_types
-        _scope_covers(trusted.scope, KnowledgeFilters(**filters))
-    elif value.operation_type == OperationType.QUERY_FORMULATION:
-        if continuing and value.max_top_k != trusted.max_top_k:
-            raise ledger.LedgerConflictError("查询形成的 max_top_k 是稳定模型输入，不能因恢复静默修改")
-    else:
-        for result in await ledger._observation_results(session, value):
-            _check_execution(result, trusted)
-
-
-async def register_authorized_operation(session, value: BusinessOperationInput, *, context):
-    if isinstance(value, ToolOperationInput):
-        await _bound_context(session, context, InvestigationAction.CONTINUE)
-        await _check_registered_operation(session, value, context)
-        row = await ledger.register_operation(session, value, created_by=context.actor_id)
-        return row.operation_key
-    trusted = await _knowledge_bound_context(session, context, InvestigationAction.CONTINUE)
-    value = BusinessOperationInput.model_validate_json(value.model_dump_json())
-    _belongs(value, context)
-    await _check_business(session, value, trusted, continuing=True)
-    row = await ledger.register_operation(session, value, created_by=trusted.actor_id)
-    return row.operation_key  # 不向仅有 CONTINUE 权限的调用方泄露历史载荷。
-
-
-async def start_authorized_attempt(session, key: str, attempt_id: str, *, context, retry=False):
-    row = await session.get(OperationRow, key)
-    if row is not None and row.schema_version == 3:
-        await _bound_context(session, context, InvestigationAction.CONTINUE)
-        stored = ledger.read_operation(row)
-        await _check_registered_operation(session, stored, context)
-        attribution = ToolAttemptAttribution(investigation_id=stored.investigation_id, round_id=stored.round_id,
-                                            actor_id=context.actor_id, tool_limits=stored.tool_limits)
-        attempt = await ledger.start_attempt(session, key, attempt_id, retry=retry, attribution=attribution)
-        return AttemptReceipt(attempt.attempt_id, attempt.status, attempt.actor_id)
-    trusted = await _knowledge_bound_context(session, context, InvestigationAction.CONTINUE)
-    row = await session.get(OperationRow, key)
-    if row is None:
-        raise ledger.LedgerIntegrityError("操作尚未登记")
-    stored = ledger.read_operation(row)  # v1 先按原始版本与完整摘要验证。
-    _belongs(stored, context)
-    await _check_business(session, business_projection(stored), trusted, continuing=True)
-    attribution = AttemptAttribution(investigation_id=stored.investigation_id, round_id=stored.round_id,
-                                     actor_id=trusted.actor_id, execution_context=trusted)
-    attempt = await ledger.start_attempt(session, key, attempt_id, retry=retry, attribution=attribution)
-    return AttemptReceipt(attempt.attempt_id, attempt.status, attempt.actor_id)
-
-
-async def read_operation_history(session, expected: BusinessOperationInput, *, context):
-    generic = isinstance(expected, ToolOperationInput)
-    trusted = (await _bound_context(session, context, InvestigationAction.READ) if generic else
-               await _knowledge_bound_context(session, context, InvestigationAction.READ))
-    expected = type(expected).model_validate_json(expected.model_dump_json())
-    _belongs(expected, context)
-    if generic:
-        await _check_registered_operation(session, expected, context)
-    else:
-        await _check_business(session, expected, trusted, continuing=False)
+async def read_operation_history(session, expected: AgentOperationInput, *, context):
+    await _bound_context(session, context, InvestigationAction.READ)
+    expected = AgentOperationInput.model_validate_json(expected.model_dump_json())
+    await _check_registered_operation(session, expected, context)
     history = await ledger.inspect_operation(session, expected)
     if history is None:
         return None
     output = []
     for attempt, artifact in history:
-        attribution = None
-        if attempt.runtime_payload is not None:
-            import json
-            contract = ToolAttemptAttribution if json.loads(attempt.runtime_payload).get("schema_version") == 2 else AttemptAttribution
-            attribution = contract.model_validate_json(attempt.runtime_payload)
-            if (input_digest(attribution) != attempt.runtime_digest or canonical_json(attribution) != attempt.runtime_payload
-                    or attribution.actor_id != attempt.actor_id):
-                raise ledger.LedgerIntegrityError("尝试身份审计载荷损坏")
-        elif attempt.actor_id is not None or attempt.runtime_digest is not None:
-            raise ledger.LedgerIntegrityError("尝试身份审计记录不完整")
+        if attempt.runtime_payload is None:
+            raise ledger.LedgerIntegrityError("尝试缺少正式审计记录")
+        attribution = ToolAttemptAttribution.model_validate_json(attempt.runtime_payload)
+        if (input_digest(attribution) != attempt.runtime_digest or canonical_json(attribution) != attempt.runtime_payload
+                or attribution.actor_id != attempt.actor_id):
+            raise ledger.LedgerIntegrityError("尝试身份审计载荷损坏")
         if artifact is not None:
             if artifact.execution is not None:
-                if generic:
-                    _check_registered_result(artifact.execution, context)
-                else:
-                    _check_execution(artifact.execution, trusted)
+                _check_registered_result(artifact.execution, context)
             elif artifact.observation is not None:
-                # 旧 v1/v2 均需重验支撑执行的当前可读范围，不因已有解释就绕过。
                 for result in await ledger._observation_results(session, expected):
-                    if generic:
-                        _check_registered_result(result, context)
-                    else:
-                        _check_execution(result, trusted)
+                    _check_registered_result(result, context)
         output.append(AttemptFact(attempt.attempt_id, attempt.attempt_number, attempt.status, attempt.resolution_code,
                                   attempt.started_at, attempt.ended_at, attempt.actor_id, attribution, artifact))
     return tuple(output)

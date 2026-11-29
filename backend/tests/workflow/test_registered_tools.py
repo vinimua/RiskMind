@@ -10,9 +10,21 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from risk_platform.execution import knowledge, tools
 from risk_platform.workflow.knowledge_tool import KnowledgeSearchTool
 from risk_platform.workflow.contracts import CapabilityType
-from test_first_round_execution import state, context
+from workflow_test_helpers import context
+from risk_platform.workflow.contracts import InitialPlanningInput, InvestigationTask
+from risk_platform.agents.subagents import AgentDefinition
 from workflow_test_helpers import runtime_for
 from test_observation import execution
+
+
+def source():
+    return InitialPlanningInput(user_query={"query":"调查","model_id":"M"}, available_capabilities=["KNOWLEDGE_RETRIEVAL"])
+
+
+def make_task():
+    definition = AgentDefinition(name="knowledge",description="调查",tools=("knowledge_search",),model="inherit",
+        max_model_calls=3,max_tool_calls=2,max_tokens=10000,timeout_seconds=30,system_prompt="调查")
+    return InvestigationTask(task_id="T0",objective="调查",expected_result="知识",agent_name="knowledge",agent_definition=definition)
 
 
 def test_tool_definition_has_no_workflow_phase_or_ambiguous_callbacks():
@@ -68,7 +80,7 @@ def test_csv_declaration_only_exposes_its_own_request_fields():
 
 def test_registered_metrics_capability_still_requires_explicit_binding():
     with pytest.raises(tools.ToolUnavailableError) as failure:
-        tools.available_tools(CapabilityType.FACT_RETRIEVAL, runtime_for(state()["planning_input"], context()))
+        tools.available_tools(CapabilityType.FACT_RETRIEVAL, runtime_for(source(), context()))
     assert failure.value.code == "TOOL_NOT_BOUND"
 
 
@@ -80,10 +92,10 @@ def test_unregistered_or_mismatched_tool_never_executes(monkeypatch, name, capab
     async def forbidden(*_, **__):
         pytest.fail("未知或错能力工具不能进入 handler")
     monkeypatch.setattr(knowledge, "execute_knowledge_search", forbidden)
-    task = state(1)["investigation_plan"].tasks[0].model_copy(update={"capability": CapabilityType(capability)})
+    task = make_task()
     with pytest.raises((ValueError, tools.ToolUnavailableError)):
-        tools.validate_tool_call(tools.ToolCall(name, {"query": "q", "top_k": 1}), task.capability,
-            runtime_for(state()["planning_input"], context()))
+        tools.validate_tool_call(tools.ToolCall(name, {"query": "q", "top_k": 1}), CapabilityType(capability),
+            runtime_for(source(), context()))
 
 
 def test_registered_dispatch_delegates_to_existing_adapter(monkeypatch):
@@ -92,9 +104,9 @@ def test_registered_dispatch_delegates_to_existing_adapter(monkeypatch):
         seen.append((task, request, options))
         return expected
     monkeypatch.setattr(knowledge, "execute_knowledge_search", adapter)
-    task, request, trusted = state(1)["investigation_plan"].tasks[0], {"query": "q", "top_k": 1}, context()
+    task, request, trusted = make_task(), {"query": "q", "top_k": 1}, context()
     result = asyncio.run(tools.KNOWLEDGE_SEARCH.tool.ainvoke(request,
-        config={"configurable": {"task": task, "runtime": runtime_for(state()["planning_input"], trusted)}}))
+        config={"configurable": {"task": task, "runtime": runtime_for(source(), trusted)}}))
     assert result == expected.model_copy(update={"tool_name": "knowledge_search", "result_version": "1"})
     assert len(seen) == 1
     assert seen[0][0] == task and seen[0][1].query == request["query"]
@@ -107,25 +119,20 @@ def test_registration_does_not_bypass_authorization(monkeypatch):
         pytest.fail("权限拒绝不能检索")
     monkeypatch.setattr(knowledge, "retrieve_dense_children", forbidden)
     result = asyncio.run(tools.KNOWLEDGE_SEARCH.tool.ainvoke({"query": "q", "top_k": 1},
-        config={"configurable": {"task": state(1)["investigation_plan"].tasks[0],
-            "runtime": runtime_for(state()["planning_input"], context(), authorize=lambda *_: False)}}))
+        config={"configurable": {"task": make_task(),
+            "runtime": runtime_for(source(), context(), authorize=lambda *_: False)}}))
     assert result.status == "REJECTED" and result.error.code == "TOOL_NOT_AUTHORIZED"
 
 
-def test_contract_digest_includes_tool_schema_and_description(monkeypatch):
-    original = tools.query_contract_digest("prompt")
-    modified = replace(tools.KNOWLEDGE_SEARCH, tool=tools.KNOWLEDGE_SEARCH.tool.model_copy(update={"description": "不同工具说明"}))
-    monkeypatch.setattr(tools, "TOOL_DEFINITIONS", MappingProxyType({modified.tool.name: modified}))
-    assert tools.query_contract_digest("prompt") != original
 
 
 @pytest.mark.parametrize("actor", ["A", "B"])
 def test_knowledge_dependencies_are_resolved_from_current_binding(monkeypatch, actor):
     from dataclasses import replace
     from test_runtime import make_runtime
-    task = state(1)["investigation_plan"].tasks[0]
+    task = make_task()
     sessions, embedder, milvus = object(), object(), object()
-    runtime = make_runtime(state()["planning_input"], context().model_copy(update={"actor_id": actor}))
+    runtime = make_runtime(source(), context().model_copy(update={"actor_id": actor}))
     binding = replace(runtime.tools[0], session_factory=sessions, embedding_client=embedder, milvus_client=milvus)
     runtime = replace(runtime, tools=(binding,))
     async def adapter(task, request, **options):
@@ -143,18 +150,3 @@ def test_knowledge_dependencies_are_resolved_from_current_binding(monkeypatch, a
     json.dumps(convert_to_openai_tool(tools.KNOWLEDGE_SEARCH.tool))
     json.dumps(binding.execution.model_dump(mode="json"))
     assert "embedding_client=" not in repr(binding) and "session_factory=" not in repr(binding)
-
-def test_required_tool_mode_is_used_by_request_and_digest(monkeypatch):
-    from risk_platform.agents.investigation import InvestigationAgent
-    from tool_model_helpers import ToolModelStub, tool_response
-    model = ToolModelStub(tool_response())
-    agent=InvestigationAgent(None,"test-model",tool_model=model)
-    task=state(1)["investigation_plan"].tasks[0]
-    call=agent.formulate_tool_call(task,state()["planning_input"],goal="test",
-        tools=[tools.KNOWLEDGE_SEARCH.tool],tool_limits={"knowledge_search":{"max_top_k":5}})
-    assert call.tool_name=="knowledge_search"
-    assert model.calls[0]["tool_choice"]=="required" and model.calls[0]["parallel_tool_calls"] is False
-    assert model.calls[0]["extra_body"]=={"thinking":{"type":"disabled"}}
-    digest=tools.query_contract_digest("prompt")
-    monkeypatch.setattr(tools,"required_tool_options",lambda:{"tool_choice":"required","parallel_tool_calls":False})
-    assert tools.query_contract_digest("prompt")!=digest

@@ -19,6 +19,12 @@ from risk_platform.conversations.repository import stable_id
 router = APIRouter()
 
 
+@router.get("/delegation-review", include_in_schema=False)
+async def delegation_review():
+    return Response((Path(__file__).parents[1] / "delegation_review.html").read_text(encoding="utf-8"),
+        media_type="text/html", headers={"Cache-Control":"no-store", "X-Content-Type-Options":"nosniff"})
+
+
 @router.get("/action-review", include_in_schema=False)
 async def action_review():
     return Response((Path(__file__).parents[1] / "action_review.html").read_text(encoding="utf-8"),
@@ -182,6 +188,23 @@ async def conversation_history(conversation_id: str, request: Request,
 @router.get("/actions/{action_id}")
 async def inspect_action(action_id: str, request: Request, actor: str = Depends(principal)):
     return action_response(await invoke(request.app.state.entry_services.inspect_action(action_id, actor=actor)))
+
+
+@router.get("/chat/conversations/{conversation_id}/delegations")
+async def conversation_delegations(conversation_id: str, request: Request, after_id: str = "",
+                                    limit: int = Query(default=50, ge=1, le=100), actor: str = Depends(principal)):
+    return await invoke(request.app.state.entry_services.delegations(conversation_id,
+        actor=actor, after_id=after_id, limit=limit))
+
+
+@router.post("/chat/delegations/{delegation_id}/cancel")
+async def cancel_delegation(delegation_id: str, request: Request, actor: str = Depends(principal)):
+    return await invoke(request.app.state.entry_services.update_delegation(delegation_id, actor=actor, operation="cancel"))
+
+
+@router.post("/chat/delegations/{delegation_id}/retry-report")
+async def retry_delegation_report(delegation_id: str, request: Request, actor: str = Depends(principal)):
+    return await invoke(request.app.state.entry_services.update_delegation(delegation_id, actor=actor, operation="retry-report"))
 
 
 @router.post("/actions/{action_id}/confirmation")

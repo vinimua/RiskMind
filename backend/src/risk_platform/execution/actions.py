@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from risk_platform.execution.contracts import ExecutionError, TaskExecutionResult
 from risk_platform.workflow.access import authorize_run
@@ -112,7 +112,7 @@ async def inspect(sessions, action_id, *, runtime):
     return view
 
 
-async def decide(sessions, action_id, *, actor, authorize, digest, approved):
+async def decide(sessions, action_id, *, actor, authorize, digest, approved, on_decision=None):
     decision = ActionDecision(digest=digest, approved=approved)
     async with sessions.begin() as session:
         row = await session.get(ControlledActionRow, action_id, with_for_update=True)
@@ -126,6 +126,8 @@ async def decide(sessions, action_id, *, actor, authorize, digest, approved):
         if row.approved is not None:
             if row.approved != approved or row.decided_by != actor:
                 raise ledger.LedgerConflictError("Approval decision cannot be replaced")
+            if on_decision is not None:
+                await on_decision(session, body["investigation_id"])
             return _view(row)
         if row.status != "PENDING_CONFIRMATION":
             raise ledger.LedgerConflictError("Action cannot be decided in this state")
@@ -137,10 +139,12 @@ async def decide(sessions, action_id, *, actor, authorize, digest, approved):
             row.approved, row.decided_by, row.decided_at = approved, actor, now
             row.status = "APPROVED" if approved else "REJECTED"
             _audit(session, row, actor, row.status, digest=digest)
+        if on_decision is not None:
+            await on_decision(session, body["investigation_id"])
         return _view(row)
 
 
-async def resolve(sessions, action_id, *, actor, authorize, resolution: ManualResolution):
+async def resolve(sessions, action_id, *, actor, authorize, resolution: ManualResolution, on_decision=None):
     """只保存有依据的人工核实，不在 HTTP 接口执行工具。"""
     async with sessions.begin() as session:
         row = await session.get(ControlledActionRow, action_id, with_for_update=True)
@@ -165,20 +169,22 @@ async def resolve(sessions, action_id, *, actor, authorize, resolution: ManualRe
             row.resolution = encoded
             _audit(session, row, actor, "MANUAL_RESOLUTION", outcome=resolution.outcome,
                 reason=resolution.reason, evidence=resolution.evidence)
+        if on_decision is not None:
+            await on_decision(session, body["investigation_id"])
         return _view(row)
 
 
 async def approval_gate(sessions, call, value, definition):
     """先保存草稿再中断；重放只读同一份材料，不重新准备。"""
     identity, runtime, policy = call.execution.identity, call.runtime, definition.approval
-    key = hashlib.sha256(f"{identity.run_id}:{value.task_id}".encode()).hexdigest()
+    key = hashlib.sha256(f"{identity.run_id}:{value.task_id}:{value.step_id}".encode()).hexdigest()
     action_id = "action-" + key
     async with sessions() as session:
         row = await session.get(ControlledActionRow, action_id)
     if row is None:
         source = runtime.investigation.planning_input
         body = dict(action_id=action_id, run_id=identity.run_id, plan_id=identity.plan_id,
-            task_id=value.task_id, investigation_id=identity.investigation_id, round_id=identity.round_id,
+            task_id=value.task_id, step_id=value.step_id, investigation_id=identity.investigation_id, round_id=identity.round_id,
             model_id=source.monitoring_alert.model_id if source.monitoring_alert else source.user_query.model_id,
             tool_name=value.tool_name, contract_version=policy.version, requested_by=runtime.actor_id,
             request=value.candidate_request, limits=value.tool_limits[value.tool_name])
@@ -199,7 +205,7 @@ async def approval_gate(sessions, call, value, definition):
                 blocked = any(_body(p)["investigation_id"] == identity.investigation_id
                     and _body(p)["tool_name"] == value.tool_name for p in prior)
                 row = ControlledActionRow(action_id=action_id, run_id=identity.run_id,
-                    plan_id=identity.plan_id, task_id=value.task_id, schema_version=1,
+                    plan_id=identity.plan_id, task_id=value.task_id, step_id=value.step_id, schema_version=1,
                     payload=payload, input_digest=hashlib.sha256(payload.encode()).hexdigest(),
                     status="REJECTED" if blocked else "PENDING_CONFIRMATION")
                 session.add(row)
@@ -255,12 +261,14 @@ async def execute_approved(sessions, call, row, definition, produce):
             _audit(session, saved, runtime.actor_id, "VERIFIED", source=source,
                 outcome="APPLIED" if isinstance(outcome, BaseModel) else outcome,
                 receipt_digest=hashlib.sha256(outcome.model_dump_json().encode()).hexdigest() if isinstance(outcome, BaseModel) else None)
+            # 创建时间来自 PostgreSQL，核实完成时间也用数据库时钟，避免主机时差。
+            verified_at = await session.scalar(select(func.clock_timestamp()))
         if isinstance(outcome, BaseModel):
             payload = definition.result_model.model_validate(outcome).model_dump(mode="json")
             definition.validate_result(definition.tool.args_schema.model_validate(body["request"]), body["limits"], outcome)
             return TaskExecutionResult(execution_id="exec-" + row.action_id, task_id=row.task_id,
                 capability=definition.capability, tool_name=body["tool_name"], result_version=definition.result_version,
-                status="SUCCEEDED", started_at=row.created_at, completed_at=datetime.now(timezone.utc), payload=payload)
+                status="SUCCEEDED", started_at=row.created_at, completed_at=verified_at, payload=payload)
         if outcome == "FAILED":
             return rejected_result(body, definition, "MANUALLY_CONFIRMED_FAILURE", status="FAILED")
         if outcome != "NOT_APPLIED":

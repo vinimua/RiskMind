@@ -4,8 +4,8 @@ from dataclasses import replace
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
-from test_ledger_postgres import database, pytestmark
-from test_recovery_postgres import Agent, resources, seed, context, retrieval
+from postgres_support import database, pytestmark
+from workflow_runner_support import Agent, resources, seed, context, retrieval
 from risk_platform.workflow.invocation import InvestigationInvocation
 from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.contracts import RoundRecord

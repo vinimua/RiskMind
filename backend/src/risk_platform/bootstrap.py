@@ -128,15 +128,15 @@ class LocalSettings(BaseModel):
 
 
 @asynccontextmanager
-async def local_services(settings):
+async def local_services(settings, *, phase="RUN", sessions=None):
     """Own every client/pool; unwind partially completed startup on failure."""
     from openai import AsyncOpenAI
     from risk_platform.knowledge.embeddings import EmbeddingClient, EMBEDDING_MODEL, DEFAULT_SILICONFLOW_BASE_URL
     from risk_platform.knowledge.milvus import get_client
 
     database_url = get_database_url()
-    embedding_key = required("SILICONFLOW_API_KEY")
-    milvus_uri = required("MILVUS_URI")
+    if phase not in {"RUN", "REPORT"}:
+        raise ValueError("未知的依赖准备阶段")
     # 每取得一个资源就登记清理动作，退出时逆序释放。
     # 启动到一半发生异常，也会清理此前已登记的资源。
     async with AsyncExitStack() as stack:
@@ -144,29 +144,34 @@ async def local_services(settings):
         # 两个 Agent 共享模型客户端；同步 close 放在线程中执行，避免阻塞事件循环。
         stack.push_async_callback(asyncio.to_thread, investigator.client.close)
         stack.push_async_callback(investigator.tool_model.root_async_client.close)
-        engine = create_async_engine(database_url, pool_pre_ping=True)
-        stack.push_async_callback(engine.dispose)
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        if sessions is None:
+            engine = create_async_engine(database_url, pool_pre_ping=True)
+            stack.push_async_callback(engine.dispose)
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+        else:
+            engine = sessions.kw["bind"]
         # sessions 是 Session 工厂，不是所有请求共用的一个事务。
         # Fail before accepting requests if deployment migrations/checkpoints are absent.
         # 这里只检查关键表是否存在，并非完整 schema 校验；建表与迁移需部署步骤显式完成。
         async with engine.connect() as connection:
-            for table in ("chat_entry_decisions", "investigation_runs", "checkpoints", "controlled_actions", "controlled_action_audit", "investigation_planning_dialogue"):
+            for table in ("chat_entry_decisions", "investigation_runs", "checkpoints", "controlled_actions", "controlled_action_audit", "investigation_planning_dialogue", "chat_delegations", "chat_delegation_reports"):
                 if await connection.scalar(text("SELECT to_regclass(:name)"), {"name": table}) is None:
                     raise RuntimeError("Database schema is not prepared; apply migrations and checkpoint setup explicitly")
-        saver = await stack.enter_async_context(postgres_checkpointer(database_url, setup=False))
-        # 复用原调查 Runner 和持久化检查点机制；本入口不另建恢复流程。
-        runner = InvestigationRunner(investigator, session_factory=sessions, checkpointer=saver)
-        stack.push_async_callback(runner.aclose)
-        embedding_api = AsyncOpenAI(api_key=embedding_key,
-            base_url=os.environ.get("SILICONFLOW_BASE_URL") or DEFAULT_SILICONFLOW_BASE_URL,
-            timeout=settings.timeout_seconds, max_retries=0)
-        stack.push_async_callback(embedding_api.close)
-        embedder = EmbeddingClient(client=embedding_api, model=EMBEDDING_MODEL)
-        # Embedding 用于检索向量，与聊天/调查使用的大模型客户端分别配置。
-        # Explicit URI creates an application-owned client, not the module singleton.
-        milvus = await asyncio.to_thread(get_client, milvus_uri)
-        stack.push_async_callback(asyncio.to_thread, milvus.close)
+            # 新契约要求 0028 已部署；不以默认值回退到旧领取方式。
+            await connection.scalar(text("SELECT run_attempts, resume_requested FROM chat_delegations LIMIT 0"))
+            await connection.scalar(text("SELECT step_id FROM investigation_operations LIMIT 0"))
+        runner = embedder = milvus = None
+        if phase == "RUN":
+            saver = await stack.enter_async_context(postgres_checkpointer(database_url, setup=False))
+            runner = InvestigationRunner(investigator, session_factory=sessions, checkpointer=saver)
+            stack.push_async_callback(runner.aclose)
+            embedding_api = AsyncOpenAI(api_key=required("SILICONFLOW_API_KEY"),
+                base_url=os.environ.get("SILICONFLOW_BASE_URL") or DEFAULT_SILICONFLOW_BASE_URL,
+                timeout=settings.timeout_seconds, max_retries=0)
+            stack.push_async_callback(embedding_api.close)
+            embedder = EmbeddingClient(client=embedding_api, model=EMBEDDING_MODEL)
+            milvus = await asyncio.to_thread(get_client, required("MILVUS_URI"))
+            stack.push_async_callback(asyncio.to_thread, milvus.close)
 
 # 应用启动
 #   → 检查配置
@@ -179,9 +184,6 @@ async def local_services(settings):
         metrics_client = None
         if settings.metrics_mcp_url is not None:
             from risk_platform.execution.metrics import connect_metrics
-            async with sessions() as session:
-                if await session.scalar(text("SELECT to_regclass('investigation_query_reads')")) is None:
-                    raise RuntimeError("指标请求阶段记录未迁移，请先应用0026迁移")
             metrics_client = await stack.enter_async_context(connect_metrics(settings.metrics_mcp_url,
                 settings.metrics_mcp_token.get_secret_value(), timeout=settings.timeout_seconds))
 
@@ -197,8 +199,9 @@ async def local_services(settings):
                 session_factory=sessions, embedding_client=embedder, milvus_client=milvus),)
             datasets = tuple(d for d in settings.csv_datasets if d.model_id == model_id)
             if metrics_client is not None:
-                from risk_platform.execution.metrics import MetricsTool
-                bound += (MetricsTool(actor_id=actor, model_id=model_id, client=metrics_client),)
+                from risk_platform.execution.metrics import MetricsTool, MetricDefinitionsTool
+                bound += (MetricsTool(actor_id=actor, model_id=model_id, client=metrics_client),
+                          MetricDefinitionsTool(actor_id=actor, model_id=model_id, client=metrics_client))
             if datasets:
                 bound += (CsvStatisticsTool(actor_id=actor, model_id=model_id, datasets=datasets),)
             if settings.report_directory is not None and {"action:request", "action:download"}.intersection(settings.action_permissions):

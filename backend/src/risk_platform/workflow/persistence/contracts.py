@@ -7,9 +7,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
 
-from risk_platform.execution.contracts import KnowledgeExecutionContext, KnowledgeSearchToolRequest, TaskExecutionResult
 from risk_platform.workflow.contracts import InitialPlanningInput, InvestigationPlan, TaskStatus
-from risk_platform.workflow.observation import RoundObservation, LegacyRoundObservation
 
 
 Identity = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=128, pattern=r"^\S+$")]
@@ -44,7 +42,7 @@ class RoundRecord(LedgerContract):
 
 
 class AcceptedPlan(LedgerContract):
-    schema_version: Literal[2] = 2
+    schema_version: Literal[4] = 4
     investigation_id: Identity
     round_id: Identity
     plan_id: Identity
@@ -83,50 +81,23 @@ class RoundProgression(LedgerContract):
 
 
 class OperationType(StrEnum):
-    QUERY_FORMULATION = "QUERY_FORMULATION"
-    KNOWLEDGE_EXECUTION = "KNOWLEDGE_EXECUTION"
     TOOL_EXECUTION = "TOOL_EXECUTION"
     OBSERVATION = "OBSERVATION"
+    AGENT_CONTEXT = "AGENT_CONTEXT"
+    AGENT_MODEL = "AGENT_MODEL"
+    AGENT_RESULT = "AGENT_RESULT"
 
 
-class OperationInput(LedgerContract):
-    investigation_id: Identity
-    round_id: Identity
-    plan_id: Identity
-    task_id: Identity | None = None
-    operation_type: OperationType
-    # 只序列化既有可信标量，不保存客户端、API Key 或 authorize。
-    context: KnowledgeExecutionContext
-    tool_name: Literal["knowledge_search"] = "knowledge_search"
-    model_name: Identity | None = None
-    prompt_version: Identity | None = None
-    candidate_request: KnowledgeSearchToolRequest | None = None
-    execution_refs: tuple[Identity, ...] = ()
-
-    @model_validator(mode="after")
-    def stage_inputs(self) -> Self:
-        if self.operation_type == OperationType.OBSERVATION:
-            if self.task_id is not None or not self.execution_refs or len(set(self.execution_refs)) != len(self.execution_refs):
-                raise ValueError("解释操作必须关联本轮执行记录，不能绑定单个任务")
-        elif self.task_id is None or self.execution_refs:
-            raise ValueError("任务操作必须提供 task_id，不能携带整轮执行引用")
-        if self.operation_type == OperationType.KNOWLEDGE_EXECUTION:
-            if self.candidate_request is None or self.model_name is not None or self.prompt_version is not None:
-                raise ValueError("知识执行输入必须包含候选请求，不包含解释模型参数")
-        elif self.candidate_request is not None or self.model_name is None or self.prompt_version is None:
-            raise ValueError("模型操作必须记录模型与提示词版本，不预填候选请求")
-        return self
-
-
-def operation_key(value: OperationInput) -> str:
+def operation_key(value) -> str:
     """身份摘要不包含业务输入；相同逻辑身份的输入变化必须触发冲突。"""
     return operation_identity_key(value.investigation_id, value.round_id, value.plan_id,
-                                  value.task_id, value.operation_type)
+                                  value.task_id, value.operation_type, step_id=value.step_id)
 
 
-def operation_identity_key(investigation_id, round_id, plan_id, task_id, operation_type) -> str:
+def operation_identity_key(investigation_id, round_id, plan_id, task_id, operation_type, *, step_id) -> str:
     """只根据逻辑操作身份定位历史；不需要当前模型配置。"""
     identity = [investigation_id, round_id, plan_id, task_id, OperationType(operation_type).value]
+    identity.append(step_id)
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -135,16 +106,3 @@ class AttemptStatus(StrEnum):
     COMMITTED = "COMMITTED"
     FAILED = "FAILED"
     UNCERTAIN = "UNCERTAIN"
-
-
-class CommittedArtifact(LedgerContract):
-    """一种产物恰好占一个字段；effective request 保留在 execution.payload.request。"""
-    query_request: KnowledgeSearchToolRequest | None = None
-    execution: TaskExecutionResult | None = None
-    observation: RoundObservation | LegacyRoundObservation | None = None
-
-    @model_validator(mode="after")
-    def exactly_one(self) -> Self:
-        if sum(value is not None for value in (self.query_request, self.execution, self.observation)) != 1:
-            raise ValueError("已提交产物必须且只能包含一种结果")
-        return self

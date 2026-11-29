@@ -8,7 +8,7 @@ from sqlalchemy.pool import NullPool
 from langgraph.types import Command
 from risk_platform.execution.contracts import TaskExecutionResult
 from risk_platform.workflow.contracts import InitialPlanningInput, InvestigationPlan
-from risk_platform.workflow.observation import RoundObservation, read_observation
+from risk_platform.workflow.observation import RoundObservation
 from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.models import AcceptedPlanRow
 from risk_platform.workflow.persistence.recovery_contracts import RunIdentity, RecoveryPolicy
@@ -42,7 +42,22 @@ class InvestigationRunner:
         """Release the dedicated lock engine; caller must first finish active runs."""
         await self._lock_engine.dispose()
 
-    async def ainvoke(self, *, context: InvestigationInvocation, plan_id=None, policy: RecoveryPolicy | None = None):
+
+# ① 校验调用上下文，检查当前执行权限
+#     ↓
+# ② 查找或确定稳定的 run_id、plan_id
+#     ↓
+# ③ _claim()：取得运行锁与执行代次
+#     ↓
+# ④ aget_state()：读取原检查点并核对账本
+#     ↓
+# ⑤ 判断当前情况
+#     ├─ 仍等待批准 → 返回等待状态
+#     ├─ 已经完成 → 复用正式结果
+#     └─ 首次执行／需要恢复 → 调用原调查图
+#     ↓
+# ⑥ 核对输出，返回结果并释放运行锁
+    async def ainvoke(self, *, context: InvestigationInvocation, plan_id=None, policy: RecoveryPolicy | None = None, control=None):
         # 对外统一包装，内部 claim 必须由本次调用鉴权和加锁后生成。
         context = require_invocation(context).runtime
         policy = RecoveryPolicy.model_validate_json((policy or RecoveryPolicy()).model_dump_json())
@@ -78,7 +93,7 @@ class InvestigationRunner:
         run_identity = RunIdentity(run_id=run_id, investigation_id=case_id, round_id=round_id, plan_id=plan_id)
         config = {"configurable": {"thread_id": run_id}}
         async with _claim(self._lock_engine, self._sessions, run_identity, context, policy,
-                          allow_planning=creating_plan or preparation is not None) as invocation:
+                          allow_planning=creating_plan or preparation is not None, control=control) as invocation:
             # 每轮最多八次读取，主图需容纳读取回边及任务、解释节点。
             config["recursion_limit"] = invocation.max_rounds * 24 + 10
             snapshot = await self._graph.aget_state(config)
@@ -115,19 +130,23 @@ class InvestigationRunner:
                     "round_complete": False, **pending}
             active = await current_round_call(output, root, sessions=self._sessions)
             await validate_checkpoint(output, active.execution, sessions=self._sessions, runtime=active.runtime)
-            # 已完成检查点也会直接返回历史指标；返回前重新验证远端访问权限。
-            if any(row.get("tool_name") == "query_model_metrics" and row.get("payload") is not None
-                   for row in output["task_execution_results"]):
-                from risk_platform.execution.metrics import binding, DefinitionRequest
+            # 已完成检查点跳过工具阶段；按注册声明重验实际含数据的返回结果。
+            from risk_platform.execution.tools import tool_definition
+            results = [TaskExecutionResult.model_validate(row) for row in output["task_execution_results"]]
+            checks = {tool_definition(result.tool_name).authorize_reuse for result in results if result.payload is not None}
+            checks.discard(None)
+            if checks:
                 import asyncio
                 async with asyncio.timeout(active.runtime.timeout_seconds):
-                    await binding(active.runtime).client.call("list_metric_definitions",
-                        DefinitionRequest(model_id=binding(active.runtime).model_id))
+                    for check in checks:
+                        await check(active.runtime)
+                # 远端等待后再次核对本地权限、运行代次和正式结果，再向调用方返回。
+                await validate_checkpoint(output, active.execution, sessions=self._sessions, runtime=active.runtime)
             return dict(run_id=active.execution.identity.run_id, plan_id=output["plan_id"],
                 planning_input=InitialPlanningInput.model_validate(output["planning_input"]),
                 investigation_plan=InvestigationPlan.model_validate(output["investigation_plan"]),
-                task_execution_results=[TaskExecutionResult.model_validate(row) for row in output["task_execution_results"]],
-                observation=read_observation(output["observation"]), round_complete=True, investigation_status="OPEN",
+                task_execution_results=results,
+                observation=RoundObservation.model_validate(output["observation"]), round_complete=True, investigation_status="OPEN",
                 **({"stop_reason": output["stop_reason"]} if output.get("stop_reason") else {}),
                 **({"root_run_id": run_id} if active.execution.identity.run_id != run_id else {}))
 # [`current_round_call()` (line 181)]：沿数据库中的正式后继关系，确定检查点目前处于哪一轮，不能只相信 State 写的运行 ID。

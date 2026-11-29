@@ -11,12 +11,12 @@ from risk_platform.workflow.observation import (
     ObservationDraft, summarize_executions, validate_observation_draft, validate_round_inputs,
 )
 from .contracts import (
-    AcceptedPlan, AttemptStatus, CommittedArtifact, Identity, InvestigationRecord, OperationInput,
+    AcceptedPlan, AttemptStatus, Identity, InvestigationRecord,
     OperationType, RoundRecord, canonical_json, input_digest, operation_key,
 )
 from .models import AcceptedPlanRow, AttemptRow, InvestigationRow, OperationRow, PlanTaskRow, ResultRow, RoundRow
-from .business_inputs import AttemptAttribution, BusinessOperationInput, ToolOperationInput, business_projection
-from .recovery_contracts import PhaseArtifact, ToolArtifact
+from .business_inputs import ToolAttemptAttribution, AgentOperationInput
+from .recovery_contracts import AgentArtifact
 
 
 class LedgerConflictError(ValueError):
@@ -33,7 +33,7 @@ async def _lock(session: AsyncSession, key: str) -> None:
 
 
 def _fresh(value: BaseModel):
-    # frozen 不会递归冻结旧契约内的列表；每次写入前重新验证独立副本。
+    # frozen 不会递归冻结列表；写入前重新验证独立副本。
     return type(value).model_validate_json(value.model_dump_json())
 
 
@@ -44,20 +44,12 @@ def _read(row, contract):
     return value
 
 
-def read_operation(row) -> OperationInput | BusinessOperationInput:
-    if row.schema_version == 3:
-        return _read(row, ToolOperationInput)
-    if row.schema_version not in (1, 2):
-        raise LedgerIntegrityError("未知操作契约版本")
-    return _read(row, OperationInput if row.schema_version == 1 else BusinessOperationInput)
+def read_operation(row) -> AgentOperationInput:
+    return _read(row, AgentOperationInput)
 
 
-def read_artifact(row) -> CommittedArtifact | PhaseArtifact:
-    if row.schema_version == 3:
-        return _read(row, ToolArtifact)
-    if row.schema_version not in (1, 2):
-        raise LedgerIntegrityError("未知产物契约版本")
-    return _read(row, CommittedArtifact if row.schema_version == 1 else PhaseArtifact)
+def read_artifact(row) -> AgentArtifact:
+    return _read(row, AgentArtifact)
 
 
 async def _insert(session, row_type, identity, value, **columns):
@@ -86,47 +78,53 @@ async def register_round(session: AsyncSession, value: RoundRecord) -> RoundRow:
 
 async def accept_plan(session: AsyncSession, value: AcceptedPlan) -> AcceptedPlanRow:
     value = _fresh(value)
+    await _lock(session, f"record:{AcceptedPlanRow.__tablename__}:{value.plan_id}")
+    if await session.get(AcceptedPlanRow, value.plan_id) is None:
+        from risk_platform.workflow.subagent_history import validate_resume
+        for task in sorted(value.plan.tasks, key=lambda t: t.agent_id):
+            await validate_resume(session, task, investigation_id=value.investigation_id)
     row, created = await _insert(session, AcceptedPlanRow, value.plan_id, value, plan_id=value.plan_id,
                                 investigation_id=value.investigation_id, round_id=value.round_id, plan_version=value.plan_version)
     if created:
         for ordinal, task in enumerate(value.plan.tasks):
-            session.add(PlanTaskRow(plan_id=value.plan_id, task_id=task.task_id, ordinal=ordinal, capability=task.capability.value))
+            session.add(PlanTaskRow(plan_id=value.plan_id, task_id=task.task_id, ordinal=ordinal,
+                agent_name=task.agent_name, agent_id=task.agent_id, resume_from=task.resume_from))
         await session.flush()
     return row
 
 
-async def register_operation(session: AsyncSession, value: OperationInput | BusinessOperationInput,
+async def register_operation(session: AsyncSession, value: AgentOperationInput,
                              *, created_by: str | None = None) -> OperationRow:
     value = _fresh(value)
     plan = await session.get(AcceptedPlanRow, value.plan_id)
     if plan is None or (plan.investigation_id, plan.round_id) != (value.investigation_id, value.round_id):
         raise LedgerIntegrityError("操作必须关联同一调查、轮次下的已接受计划")
-    _read(plan, AcceptedPlan)
+    accepted = _read(plan, AcceptedPlan)
     if value.task_id is not None:
         task = await session.get(PlanTaskRow, (value.plan_id, value.task_id))
-        expected = value.capability if isinstance(value, ToolOperationInput) else CapabilityType.KNOWLEDGE_RETRIEVAL.value
-        if task is None or task.capability != expected:
+        if task is None:
             raise LedgerIntegrityError("当前账本操作只支持计划中的正式知识任务")
+        formal = next(t for t in accepted.plan.tasks if t.task_id == value.task_id)
+        if set(value.tool_limits) - set(formal.agent_definition.tools):
+            raise LedgerIntegrityError("步骤工具超出正式执行者定义")
     if value.operation_type == OperationType.OBSERVATION:
         await _observation_results(session, value)
     key = operation_key(value)
-    if isinstance(value, (BusinessOperationInput, ToolOperationInput)):
-        TypeAdapter(Identity).validate_python(created_by)
-        # 同 key 已有 v1 时保持原文和摘要，显式验证稳定业务输入，不伪装成 v2。
-        await _lock(session, f"record:{OperationRow.__tablename__}:{key}")
-        existing = await session.get(OperationRow, key)
-        if existing is not None:
-            if business_projection(read_operation(existing)) != value:
-                raise LedgerConflictError("同一操作的稳定业务输入冲突")
-            return existing
+    TypeAdapter(Identity).validate_python(created_by)
+    await _lock(session, f"record:{OperationRow.__tablename__}:{key}")
+    existing = await session.get(OperationRow, key)
+    if existing is not None:
+        if read_operation(existing) != value:
+            raise LedgerConflictError("同一操作的稳定业务输入冲突")
+        return existing
     return (await _insert(session, OperationRow, key, value, operation_key=key,
                           investigation_id=value.investigation_id, round_id=value.round_id,
                           plan_id=value.plan_id, task_id=value.task_id, operation_type=value.operation_type.value,
-                          created_by=created_by))[0]
+                          step_id=value.step_id, created_by=created_by))[0]
 
 
 async def start_attempt(session: AsyncSession, key: str, attempt_id: str, *, retry: bool = False,
-                        attribution: AttemptAttribution) -> AttemptRow:
+                        attribution: ToolAttemptAttribution) -> AttemptRow:
     """必须在外部调用前提交本事务。retry=True 只是显式登记，不执行重试。"""
     TypeAdapter(Identity).validate_python(attempt_id)
     attribution = _fresh(attribution)
@@ -143,7 +141,7 @@ async def start_attempt(session: AsyncSession, key: str, attempt_id: str, *, ret
         if existing.operation_key != key:
             raise LedgerConflictError("尝试身份已经属于其他操作")
         if existing.runtime_payload != canonical_json(attribution):
-            raise LedgerConflictError("重复尝试不能替换发起人或运行上下文；旧记录缺失归因不能补写")
+            raise LedgerConflictError("重复尝试不能替换发起人或运行上下文")
         return existing
     attempts = list((await session.scalars(select(AttemptRow).where(AttemptRow.operation_key == key)
                                            .order_by(AttemptRow.attempt_number)
@@ -191,86 +189,107 @@ async def _observation_results(session, operation):
     results = []
     for execution_id in operation.execution_refs:
         row = await session.scalar(select(ResultRow).join(OperationRow, ResultRow.operation_key == OperationRow.operation_key)
-                                   .where(ResultRow.execution_id == execution_id, OperationRow.plan_id == operation.plan_id))
+                                   .where(ResultRow.execution_id == execution_id, OperationRow.investigation_id == operation.investigation_id))
         if row is None:
             raise LedgerIntegrityError("解释引用的执行结果未提交或不属于本计划")
         artifact = read_artifact(row)
         results.append(artifact.execution)
     plan_row = await session.get(AcceptedPlanRow, operation.plan_id)
     plan = _read(plan_row, AcceptedPlan).plan
-    for task, result in zip(plan.tasks, results):
-        task.status = TaskStatus.COMPLETED if result.status == "SUCCEEDED" else TaskStatus.FAILED
-    validate_round_inputs(plan, results)
+    outcomes = []
+    for result_id in operation.task_refs:
+        row = await session.get(ResultRow, result_id)
+        if row is None:
+            raise LedgerIntegrityError("解释引用了不存在的任务结果")
+        source = read_operation(await session.get(OperationRow, row.operation_key))
+        artifact = read_artifact(row)
+        if source.plan_id != operation.plan_id or artifact.task_result is None:
+            raise LedgerIntegrityError("任务结果不属于当前计划")
+        outcomes.append(artifact.task_result)
+    if [r.task_id for r in outcomes] != [t.task_id for t in plan.tasks]:
+        raise LedgerIntegrityError("解释必须覆盖且仅覆盖所有正式任务")
+    if tuple(dict.fromkeys(e for r in outcomes for e in r.execution_refs)) != operation.execution_refs:
+        raise LedgerIntegrityError("解释工具事实与任务结果引用不一致")
+    for task, outcome in zip(plan.tasks, outcomes, strict=True):
+        task.status = {"COMPLETED": TaskStatus.COMPLETED, "PARTIAL": TaskStatus.PARTIAL, "FAILED": TaskStatus.FAILED}[outcome.status]
+    validate_round_inputs(plan, results, agent_results=outcomes)
+    return results
+
+
+async def task_execution_results(session, operation, *, inherited_results=None):
+    """任务证据只允许本任务结果和固定续接链中的正式证据。"""
+    # 授权入口传入本次已核验的来源；独立账本校验仍自行核对正式续接关系。
+    inherited = set(inherited_results or ())
+    if inherited_results is None:
+        plan = _read(await session.get(AcceptedPlanRow, operation.plan_id), AcceptedPlan).plan
+        task = next(t for t in plan.tasks if t.task_id == operation.task_id)
+        if task.resume_from:
+            from risk_platform.workflow.subagent_history import history_chain
+            chain = await history_chain(session, task.resume_from, investigation_id=operation.investigation_id)
+            if any(t.agent_id != task.agent_id or t.agent_definition != task.agent_definition for t, _, _, _ in chain):
+                raise LedgerIntegrityError("证据来源不属于当前实例")
+            inherited.update(chain[-1][3].execution_refs)
+    results = []
+    for ref in operation.execution_refs:
+        if inherited_results is not None and ref in inherited_results:
+            results.append(inherited_results[ref])
+            continue
+        row = await session.scalar(select(ResultRow).where(ResultRow.execution_id == ref))
+        source = read_operation(await session.get(OperationRow, row.operation_key)) if row else None
+        if source is None or source.investigation_id != operation.investigation_id or (
+                (source.plan_id, source.task_id) != (operation.plan_id, operation.task_id) and ref not in inherited):
+            raise LedgerIntegrityError("任务引用未提交或不属于本实例的工具结果")
+        from .recovery_models import InvestigationRunSelectionRow
+        if await session.scalar(select(InvestigationRunSelectionRow.result_id).where(
+                InvestigationRunSelectionRow.result_id == row.result_id)) is None:
+            raise LedgerIntegrityError("工具结果没有被正式运行选定")
+        results.append(read_artifact(row).execution)
     return results
 
 
 async def _validate_artifact(session, operation, artifact):
-    if isinstance(operation, ToolOperationInput) and operation.operation_type != OperationType.OBSERVATION:
-        from risk_platform.execution.tools import tool_definition
-        if not isinstance(artifact, ToolArtifact):
-            raise LedgerIntegrityError("通用操作必须保存通用版本产物")
-        if operation.operation_type == OperationType.QUERY_FORMULATION:
-            if artifact.query_request is not None:
-                call = artifact.query_request
-                definition = tool_definition(call.tool_name)
-                if call.tool_name not in operation.tool_limits or definition.capability != operation.capability:
-                    raise LedgerIntegrityError("工具选择不属于本次任务或允许列表")
-                definition.tool.args_schema.model_validate(call.arguments)
-            elif (artifact.execution is None or artifact.execution.task_id != operation.task_id or
-                  artifact.execution.capability != operation.capability or artifact.execution.status == "SUCCEEDED"):
-                raise LedgerIntegrityError("请求形成产物与任务不匹配")
-        else:
-            result = artifact.execution
-            if (result is None or result.task_id != operation.task_id or result.capability != operation.capability or
-                    result.tool_name != operation.tool_name):
-                raise LedgerIntegrityError("工具结果与操作身份不一致")
-            definition = tool_definition(operation.tool_name)
-            if result.result_version != definition.result_version:
-                raise LedgerIntegrityError("工具结果协议版本不一致")
-            definition.tool.args_schema.model_validate(operation.candidate_request)
-            if result.payload is not None:
-                payload = definition.result_model.model_validate(result.payload)
-                definition.validate_result(definition.tool.args_schema.model_validate(operation.candidate_request),
-                                              operation.tool_limits[operation.tool_name], payload)
+    if operation.operation_type == OperationType.AGENT_CONTEXT:
+        from risk_platform.workflow.subagent_context import validate_context
+        validate_context(artifact.context)
+        if artifact.context["kind"] == "read" and artifact.context["body"].get("execution_id") not in operation.execution_refs:
+            raise LedgerIntegrityError("补读产物未关联正式执行来源")
         return
-    if operation.operation_type == OperationType.QUERY_FORMULATION:
-        if artifact.query_request is None:
-            failed = artifact.execution
-            if (not isinstance(artifact, PhaseArtifact) or failed is None or failed.task_id != operation.task_id
-                    or failed.capability != CapabilityType.KNOWLEDGE_RETRIEVAL or failed.status != "FAILED"
-                    or failed.error is None or not failed.error.code.startswith("QUERY_FORMULATION_")):
-                raise LedgerIntegrityError("查询形成必须提交候选请求或 v2 的查询失败事实")
-    elif operation.operation_type == OperationType.KNOWLEDGE_EXECUTION:
+    if operation.operation_type in (OperationType.AGENT_MODEL, OperationType.AGENT_RESULT):
+        if not isinstance(artifact, AgentArtifact):
+            raise LedgerIntegrityError("子 Agent 步骤必须保存对应版本产物")
+        if operation.operation_type == OperationType.AGENT_MODEL:
+            from langchain_core.messages import AIMessage
+            # 这里保存模型实际返回的原始响应，不把它当成已授权的工具调用。
+            # 工具名、数量及参数由子 Agent 执行边界校验，非法响应也需可靠记录以便结算任务。
+            AIMessage.model_validate(artifact.message)
+        elif artifact.task_result is None or artifact.task_result.task_id != operation.task_id:
+            raise LedgerIntegrityError("任务结果与正式任务不一致")
+        else:
+            outcome = artifact.task_result
+            if outcome.execution_refs != operation.execution_refs:
+                raise LedgerIntegrityError("任务结果引用与阶段输入不一致")
+            plan = _read(await session.get(AcceptedPlanRow, operation.plan_id), AcceptedPlan).plan
+            task = next(t for t in plan.tasks if t.task_id == operation.task_id)
+            if outcome.agent_name != task.agent_name:
+                raise LedgerIntegrityError("任务结果执行者与正式计划不一致")
+            results = await task_execution_results(session, operation)
+            validate_observation_draft(ObservationDraft(findings=outcome.findings,
+                unresolved_questions=outcome.unresolved_questions, action="STOP", stop_reason=outcome.stop_reason), results)
+        return
+    if operation.operation_type == OperationType.TOOL_EXECUTION:
+        from risk_platform.execution.tools import tool_definition
         result = artifact.execution
-        if result is None or result.task_id != operation.task_id or result.capability != CapabilityType.KNOWLEDGE_RETRIEVAL:
-            raise LedgerIntegrityError("执行结果与正式任务身份或能力不一致")
+        if (result is None or result.task_id != operation.task_id or result.capability != operation.capability
+                or result.tool_name != operation.tool_name):
+            raise LedgerIntegrityError("工具结果与操作身份不一致")
+        definition = tool_definition(operation.tool_name)
+        if result.result_version != definition.result_version:
+            raise LedgerIntegrityError("工具结果协议版本不一致")
+        request = definition.tool.args_schema.model_validate(operation.candidate_request)
         if result.payload is not None:
-            if isinstance(operation, OperationInput):
-                scope, profile, limit = operation.context.scope, operation.context.index_profile, operation.context.max_top_k
-            else:
-                scope, profile, limit = operation.scope, operation.index_profile, operation.candidate_request.top_k
-            if result.payload.retrieved.snapshot.index_profile != profile:
-                raise LedgerIntegrityError("执行结果的 profile 与可信输入不一致")
-            candidate, effective = operation.candidate_request, result.payload.request
-            expected = candidate.filters.model_dump(mode="json")
-            for field, allowed in scope.model_dump(mode="json").items():
-                if allowed is None:
-                    continue
-                supplied = expected[field]
-                if field == "document_types":
-                    if not allowed:
-                        continue
-                    if supplied and not set(supplied).issubset(allowed):
-                        raise LedgerIntegrityError("候选请求超出可信类型范围")
-                    if not supplied:
-                        expected[field] = allowed
-                elif supplied is not None and supplied != allowed:
-                    raise LedgerIntegrityError("候选请求超出可信范围")
-                if supplied is None:
-                    expected[field] = allowed
-            if (candidate.query != effective.query or candidate.top_k != effective.top_k
-                    or effective.top_k > limit or effective.filters.model_dump(mode="json") != expected):
-                raise LedgerIntegrityError("实际执行请求与候选请求及可信范围不一致")
+            payload = definition.result_model.model_validate(result.payload)
+            definition.validate_result(request, operation.tool_limits[operation.tool_name], payload)
+        return
     else:
         observation = artifact.observation
         if observation is None or observation.execution_refs != operation.execution_refs:
@@ -280,9 +299,6 @@ async def _validate_artifact(session, operation, artifact):
         if observation.execution_summaries != summaries:
             raise LedgerIntegrityError("解释系统摘要与真实执行记录不一致")
         if observation.status == "SUCCEEDED":
-            # 新提交只接受 v2；旧格式由 read_artifact 保持原文回查。
-            if getattr(observation, "schema_version", None) != 2:
-                raise LedgerIntegrityError("旧 Observation 只读，不能作为新解释提交")
             validate_observation_draft(ObservationDraft(
                 findings=observation.findings, unresolved_questions=observation.unresolved_questions,
                 action=observation.action, stop_reason=observation.stop_reason,
@@ -290,7 +306,7 @@ async def _validate_artifact(session, operation, artifact):
 
 
 
-async def commit_result(session: AsyncSession, attempt_id: str, result_id: str, artifact: CommittedArtifact) -> ResultRow:
+async def commit_result(session: AsyncSession, attempt_id: str, result_id: str, artifact: AgentArtifact) -> ResultRow:
     """产物与 Attempt.COMMITTED 同事务提交；COMMITTED 不等于业务 SUCCEEDED。"""
     TypeAdapter(Identity).validate_python(result_id)
     artifact = _fresh(artifact)
@@ -318,7 +334,7 @@ async def commit_result(session: AsyncSession, attempt_id: str, result_id: str, 
     return row
 
 
-async def inspect_operation(session: AsyncSession, value: OperationInput | BusinessOperationInput) -> tuple[tuple[AttemptRow, CommittedArtifact | None], ...] | None:
+async def inspect_operation(session: AsyncSession, value: AgentOperationInput) -> tuple[tuple[AttemptRow, AgentArtifact | None], ...] | None:
     """None=未登记，空 tuple=已登记未尝试；返回全部历史，不替调用方挑选重试结果。"""
     value = _fresh(value)
     key = operation_key(value)
@@ -326,7 +342,7 @@ async def inspect_operation(session: AsyncSession, value: OperationInput | Busin
     if row is None:
         return None
     stored = read_operation(row)
-    matches = business_projection(stored) == value if isinstance(value, (BusinessOperationInput, ToolOperationInput)) else stored == value
+    matches = stored == value
     if not matches:
         raise LedgerConflictError("同一逻辑操作的输入摘要冲突")
     history = []

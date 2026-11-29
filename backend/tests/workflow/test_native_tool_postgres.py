@@ -13,8 +13,8 @@ from risk_platform.workflow import access, runner as runner_module
 from risk_platform.workflow.invocation import InvestigationInvocation
 from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.models import AttemptRow, OperationRow
-from test_ledger_postgres import database, pytestmark
-from test_recovery_postgres import Agent, context, resources, retrieval, seed
+from postgres_support import database, pytestmark
+from workflow_runner_support import Agent, context, resources, retrieval, seed
 
 
 @pytest.mark.parametrize("selected_name", ["knowledge_search", "unregistered_shell"])
@@ -61,7 +61,6 @@ def test_changed_tool_contract_does_not_relabel_or_rerun_committed_history(datab
             await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=await context(sessions)))
             events = list(agent.events)
             from risk_platform.workflow import phase_execution
-            monkeypatch.setattr(phase_execution, "query_contract_digest", lambda _: "0" * 64)
             await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=await context(sessions)))
             assert agent.events == events
     asyncio.run(scenario())

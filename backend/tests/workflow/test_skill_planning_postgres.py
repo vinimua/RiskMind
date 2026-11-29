@@ -5,9 +5,9 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 import pytest
 
-from test_ledger_postgres import database, pytestmark
+from postgres_support import database, pytestmark
 from test_initial_planning_postgres import Planner, seed_round, call
-from test_recovery_postgres import resources, retrieval, ProcessLost
+from workflow_runner_support import resources, retrieval, ProcessLost
 from risk_platform.workflow.persistence.planning_models import PlanningDialogueRow
 from risk_platform.workflow.persistence.recovery_contracts import RecoveryPolicy
 from risk_platform.workflow.planning import PlanningPreparationError, planning_methods

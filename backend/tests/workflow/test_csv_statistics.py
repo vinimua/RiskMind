@@ -191,7 +191,7 @@ def test_csv_persists_and_recovers_without_rescan(database, dataset, monkeypatch
     from risk_platform.workflow.persistence import repository as ledger
     from risk_platform.workflow.persistence.contracts import InvestigationRecord, RoundRecord
     from risk_platform.workflow.persistence.models import ResultRow
-    from test_recovery_postgres import resources, ProcessLost
+    from workflow_runner_support import resources, ProcessLost
     agent = Agent()
     original = phase_execution._phase
     crashed = []
@@ -238,4 +238,4 @@ def test_csv_persists_and_recovers_without_rescan(database, dataset, monkeypatch
 
 
 # Fixture uses isolated schemas, never the application's business schema.
-from test_ledger_postgres import database
+from postgres_support import database

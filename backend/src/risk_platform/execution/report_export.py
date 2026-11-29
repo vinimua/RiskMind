@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from risk_platform.execution.contracts import ExecutionContract, TaskExecutionResult
 from risk_platform.workflow.runtime import InvestigationAction, InvestigationAccessError, check_runtime
+from risk_platform.workflow.contracts import CapabilityType
 
 
 class ReportRequest(ExecutionContract):
@@ -172,7 +173,7 @@ async def export_report(config: RunnableConfig, **arguments):
     if not isinstance(receipt, ReportReceipt):
         raise RuntimeError("Report publication could not be verified")
     return TaskExecutionResult(execution_id="exec-" + cfg["action_id"], task_id=task.task_id,
-        capability=task.capability, tool_name=ReportExportTool.name, result_version="1", status="SUCCEEDED",
+        capability=CapabilityType.COMPUTATION, tool_name=ReportExportTool.name, result_version="1", status="SUCCEEDED",
         started_at=started, completed_at=datetime.now(timezone.utc), payload=receipt.model_dump(mode="json"))
 
 

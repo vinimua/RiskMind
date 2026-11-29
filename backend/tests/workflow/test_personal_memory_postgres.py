@@ -3,7 +3,7 @@ import asyncio
 import pytest
 from sqlalchemy import select, inspect, text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from test_ledger_postgres import database, pytestmark
+from postgres_support import database, pytestmark
 from test_entrypoints_postgres import service
 from risk_platform.memory import personal
 from risk_platform.memory.models import PersonalNoteRevisionRow, MemoryMaintenanceRow
@@ -131,7 +131,7 @@ def test_upgrade_discards_old_memory_but_preserves_answer(monkeypatch):
     from uuid import uuid4
     from sqlalchemy import create_engine, make_url
     from alembic import command
-    from test_ledger_postgres import config
+    from postgres_support import config
     from risk_platform.conversations.models import ConversationRow, ChatTurnRow, EntryDecisionRow
     from risk_platform.conversations.contracts import ChatResponse
     from risk_platform.conversations.repository import complete_turn

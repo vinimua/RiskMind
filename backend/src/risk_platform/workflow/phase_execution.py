@@ -4,26 +4,110 @@ import asyncio
 import hashlib
 import json
 import logging
-from risk_platform.agents.prompts import TOOL_SELECTION_SYSTEM_PROMPT, OBSERVATION_SYSTEM_PROMPT
-from risk_platform.memory.repository import capture_observation, context_for_stage
-from risk_platform.execution.tools import query_contract_digest, available_tools, tool_definition, validate_tool_call, ToolCall
+from risk_platform.agents.prompts import OBSERVATION_SYSTEM_PROMPT
+from risk_platform.memory.repository import capture_observation
+from risk_platform.execution.tools import tool_definition
 from uuid import uuid4
 from pydantic import BaseModel
 from sqlalchemy import select
 from risk_platform.workflow import access
-from risk_platform.execution.contracts import QueryOutcome
 from risk_platform.workflow.persistence import repository as ledger
-from risk_platform.workflow.persistence.business_inputs import ToolOperationInput
+from risk_platform.workflow.persistence.business_inputs import AgentOperationInput
 from risk_platform.workflow.persistence.contracts import OperationType, operation_key
 from risk_platform.workflow.persistence.models import ResultRow, OperationRow
-from risk_platform.workflow.persistence.business_inputs import business_projection
-from risk_platform.workflow.persistence.recovery_contracts import ToolArtifact, RegisteredCall
+from risk_platform.workflow.persistence.recovery_contracts import AgentArtifact
 from risk_platform.workflow.persistence.recovery_models import InvestigationRunAttemptRow, InvestigationRunSelectionRow
 from risk_platform.workflow.access import authorize_run
 from risk_platform.workflow.run_guard import RecoveryBlockedError
-from risk_platform.core.token_budget import TOKENIZER_SHA256
+from risk_platform.core.token_budget import TOKENIZER_SHA256, ContextBudgetExceeded
 
 logger = logging.getLogger(__name__)
+
+
+async def model_phase(produce, *, sessions, call, task, step_id, model_name, prompt_digest, limits, context_step_id):
+    identity = call.execution.identity
+    value = AgentOperationInput(investigation_id=identity.investigation_id, round_id=identity.round_id,
+        plan_id=identity.plan_id, task_id=task.task_id, step_id=step_id,
+        operation_type=OperationType.AGENT_MODEL, model_name=model_name,
+        prompt_version=prompt_digest, tool_limits=limits)
+
+    async def generate():
+        return AgentArtifact(message=(await produce()).model_dump(mode="json"))
+
+    from langchain_core.messages import AIMessage
+    response = None
+    try:
+        artifact = await _phase(sessions, call.execution, value, generate, runtime=call.runtime)
+        response = AIMessage.model_validate(artifact.message)
+    except ContextBudgetExceeded:
+        pass
+    context = None
+    linked = response.response_metadata.get("agent_context_step") if response is not None else context_step_id
+    if linked is not None:
+        if linked != context_step_id:
+            raise ledger.LedgerIntegrityError("模型响应关联了其他上下文步骤")
+        # 成功和已知超限均从同一正式上下文产物取得边界及用量。
+        async with sessions() as session:
+            await authorize_run(session, call.runtime)
+            await call.execution.guard.check(session)
+            record = (await session.execute(select(OperationRow, ResultRow).select_from(ResultRow)
+                .join(InvestigationRunSelectionRow, InvestigationRunSelectionRow.result_id == ResultRow.result_id)
+                .join(OperationRow, OperationRow.operation_key == ResultRow.operation_key)
+                .where(InvestigationRunSelectionRow.run_id == identity.run_id,
+                    OperationRow.plan_id == identity.plan_id, OperationRow.task_id == task.task_id,
+                    OperationRow.operation_type == OperationType.AGENT_CONTEXT, OperationRow.step_id == linked))).one_or_none()
+            if record is not None:
+                op_row, row = record
+                operation = ledger.read_operation(op_row)
+                await access._check_registered_operation(session, operation, call.runtime)
+                context = ledger.read_artifact(row).context
+            elif response is not None:
+                raise ledger.LedgerIntegrityError("模型响应关联的上下文产物缺失")
+    return response, context
+
+
+async def context_phase(produce, *, sessions, call, task, step_id, model_name, prompt_digest, execution_refs=()):
+    """压缩及补读先提交再使用；复用阶段鉴权、运行权和恢复协议。"""
+    identity = call.execution.identity
+    value = AgentOperationInput(investigation_id=identity.investigation_id, round_id=identity.round_id,
+        plan_id=identity.plan_id, task_id=task.task_id, step_id=step_id,
+        operation_type=OperationType.AGENT_CONTEXT, model_name=model_name, prompt_version=prompt_digest,
+        execution_refs=tuple(execution_refs))
+    async def generate():
+        return AgentArtifact(context=await produce())
+    artifact = await _phase(sessions, call.execution, value, generate, runtime=call.runtime)
+    return artifact.context
+
+
+async def task_result_phase(outcome, *, sessions, call, task, step_id, model_name, prompt_digest, execution_refs):
+    """任务结果已计算完成；登记、提交和选择在同一事务内生效。"""
+    execution, runtime = call.execution, call.runtime
+    identity = execution.identity
+    value = AgentOperationInput(investigation_id=identity.investigation_id, round_id=identity.round_id,
+        plan_id=identity.plan_id, task_id=task.task_id, step_id=step_id,
+        operation_type=OperationType.AGENT_RESULT, model_name=model_name,
+        prompt_version=prompt_digest, execution_refs=tuple(execution_refs))
+    await execution.guard.before_step()
+    async with sessions.begin() as session:
+        await authorize_run(session, runtime)
+        await execution.guard.check(session)
+        history = await access.read_operation_history(session, value, context=runtime)
+        key = (await ledger.register_operation(session, value, created_by=runtime.actor_id)).operation_key
+        selected = await _selection(session, execution, value, history)
+        if selected is not None:
+            return selected.task_result
+        from risk_platform.workflow.persistence.business_inputs import ToolAttemptAttribution
+        attempt_id = "attempt-" + uuid4().hex
+        attribution = ToolAttemptAttribution(investigation_id=identity.investigation_id,
+            round_id=identity.round_id, actor_id=runtime.actor_id, tool_limits={})
+        await ledger.start_attempt(session, key, attempt_id, attribution=attribution)
+        session.add(InvestigationRunAttemptRow(attempt_id=attempt_id, run_id=identity.run_id,
+            generation=execution.guard.generation))
+        result = await ledger.commit_result(session, attempt_id, "result-" + uuid4().hex,
+            AgentArtifact(task_result=outcome))
+        session.add(InvestigationRunSelectionRow(run_id=identity.run_id, operation_key=key,
+            result_id=result.result_id, generation=execution.guard.generation))
+    return outcome
 
 
 async def _selection(session, invocation, value, history, *, require=False):
@@ -66,40 +150,31 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
     三个短事务之间不持有前一事务的行锁，但外层 _claim 的会话级运行锁仍然持有。
     sessions.begin() 正常退出时提交，异常退出时回滚；flush() 本身不代表提交。
     """
-    # 指标历史复用前重新向数据服务验证访问；网络等待不持有数据库事务。
-    if "query_model_metrics" in value.tool_limits:
-        from risk_platform.execution.metrics import binding, DefinitionRequest
-        async with asyncio.timeout(runtime.timeout_seconds):
-            await binding(runtime).client.call("list_metric_definitions",
-                DefinitionRequest(model_id=binding(runtime).model_id))
+    await invocation.guard.before_step()
     # 事务 1：登记/核对操作，优先复用正式结果，否则结算旧运行留下的不确定尝试。
     async with sessions.begin() as session:
         # 恢复也要重新鉴权；曾经有权限，不代表当前仍有权读取和继续执行。
         await authorize_run(session, runtime)
         # 检查持锁连接和 generation，防止失去执行权的旧运行继续修改账本。
         await invocation.guard.check(session)
-        legacy = await session.scalar(select(OperationRow.operation_key).where(
-            OperationRow.plan_id == invocation.identity.plan_id,
-            OperationRow.schema_version < 3).limit(1))
-        if legacy is not None:
-            # 只读历史仍由 repository 支持；续跑不得自动换协议、产生第二次外部调用。
-            raise RecoveryBlockedError("Legacy stage records require explicit migration before execution")
-        # 已选定结果属于历史协议。仅模型/提示词变化时可以读取旧结果，不能冒充新模型重做。
+        # 已选定结果保持其原模型与提示词归属，恢复不得冒充新模型重做。
         key = operation_key(value)
         selected = await session.get(InvestigationRunSelectionRow, (invocation.identity.run_id, key))
         if selected is not None:
             stored = await session.get(OperationRow, key)
             if stored is None:
                 raise ledger.LedgerIntegrityError("已选结果缺少阶段输入")
-            historical = business_projection(ledger.read_operation(stored))
+            historical = ledger.read_operation(stored)
             fields = {"model_name", "prompt_version"}
             if historical.model_dump(exclude=fields) != value.model_dump(exclude=fields):
                 raise ledger.LedgerConflictError("阶段业务输入变化，不能复用历史结果")
             history = await access.read_operation_history(session, historical, context=runtime)
             return await _selection(session, invocation, historical, history, require=True)
         # 尚未固定结果的同一操作必须保持输入一致，禁止在未知尝试后静默切换协议。
-        key = await access.register_authorized_operation(session, value, context=runtime)
         history = await access.read_operation_history(session, value, context=runtime)
+        if any(fact.resolution_code == "CONTEXT_BUDGET_EXHAUSTED" for fact in history or ()):
+            raise ContextBudgetExceeded("已保存的模型输入超限，停止重复调用")
+        key = (await ledger.register_operation(session, value, created_by=runtime.actor_id)).operation_key
         # 返回本轮已固定的结果，或选择唯一/显式指定的已提交结果；不擅自取“最新成功”。
         artifact = await _selection(session, invocation, value, history)
         if artifact is not None:
@@ -128,7 +203,10 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
             raise RecoveryBlockedError("存在失败尝试，当前策略不允许重试")
         # 重试创建新 Attempt，不覆盖旧尝试；有历史时显式走 repository 的重试检查。
         attempt_id = "attempt-" + uuid4().hex
-        await access.start_authorized_attempt(session, key, attempt_id, context=runtime, retry=bool(history))
+        from risk_platform.workflow.persistence.business_inputs import ToolAttemptAttribution
+        attribution = ToolAttemptAttribution(investigation_id=value.investigation_id, round_id=value.round_id,
+            actor_id=runtime.actor_id, tool_limits=value.tool_limits)
+        await ledger.start_attempt(session, key, attempt_id, attribution=attribution, retry=bool(history))
         # 记录此次尝试由哪个 run / generation 发起，供下次恢复判断归属。
         session.add(InvestigationRunAttemptRow(attempt_id=attempt_id, run_id=invocation.identity.run_id,
                                               generation=invocation.guard.generation))
@@ -136,12 +214,23 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
     # STARTED 与本次 claim 已提交；未知中断不在此伪造 FAILED，也不自动重试。
     # 外部调用放在事务之外：等待模型/检索时，不一直占用上述事务和行锁。
     # 若这里抛错或进程退出，保留 STARTED，后续恢复再判断是否结算 UNCERTAIN。
-    artifact = await (recover() if recover is not None and history else produce())
+    try:
+        artifact = await (recover() if recover is not None and history else produce())
+    except ContextBudgetExceeded:
+        if value.operation_type not in (OperationType.AGENT_MODEL, OperationType.AGENT_CONTEXT):
+            raise
+        # 明确的输入超限没有业务副作用；保存失败原因，恢复时继续结算 PARTIAL。
+        async with sessions.begin() as session:
+            await authorize_run(session, runtime)
+            await invocation.guard.check(session)
+            await ledger.settle_attempt(session, attempt_id, "FAILED", code="CONTEXT_BUDGET_EXHAUSTED")
+        raise
     # 事务 3：结果、Attempt.COMMITTED、本轮选定结果一起提交，任一失败则整体回滚。
     async with sessions.begin() as session:
         await authorize_run(session, runtime)
         # 外部调用期间可能已经失去锁或权限，因此返回结果后也必须重新检查。
         await invocation.guard.check(session)
+        await access._check_registered_operation(session, value, runtime)
         # COMMITTED 表示结果可靠落库；artifact 内业务状态仍可能是 FAILED / REJECTED。
         result = await ledger.commit_result(session, attempt_id, "result-" + uuid4().hex, artifact)
         if action_id is not None:
@@ -162,74 +251,46 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
     # 已退出事务 3，提交成功后才把阶段产物交给调用方。
     return artifact
 
-async def query_phase(produce, *, sessions, call, model_name, task_id, capability, skill_materials=()):
-    """生成或复用工具请求；只有实际生成时才读取阶段记忆。"""
-    execution, runtime = call.execution, call.runtime
-    identity = execution.identity
-    definitions = available_tools(capability, runtime)
-    value = ToolOperationInput(investigation_id=identity.investigation_id, round_id=identity.round_id,
-        plan_id=identity.plan_id, task_id=task_id, operation_type=OperationType.QUERY_FORMULATION,
-        capability=capability.value, model_name=model_name,
-        prompt_version=query_contract_digest(TOOL_SELECTION_SYSTEM_PROMPT +
-            json.dumps(skill_materials, ensure_ascii=False, sort_keys=True),
-            capability=capability, names=tuple(d.tool.name for d in definitions)),
-        tool_limits={d.tool.name: d.stage_limits(runtime) for d in definitions})
-    async def generate():
-        async with sessions.begin() as session:
-            await authorize_run(session, runtime)
-            await execution.guard.check(session)
-            memory = await context_for_stage(session, runtime=runtime,
-                run_id=execution.identity.run_id,
-                stage="QUERY:" + hashlib.sha256(value.task_id.encode()).hexdigest())
-        options = {"memory_context": memory} if memory.memories else {}
-        if any(d.tool.name == "query_model_metrics" for d in definitions):
-            from functools import partial
-            from risk_platform.execution.metric_reads import read_events, read_definition
-            async with sessions.begin() as session:
-                await authorize_run(session, runtime)
-                await execution.guard.check(session)
-                events = await read_events(session, identity.run_id, task_id)
-            options.update(definition_events=events, definition_reader=partial(read_definition,
-                sessions=sessions, invocation=execution, runtime=runtime, task_id=task_id))
-        outcome = await produce(**options)
-        if outcome.failure is not None:
-            return ToolArtifact(execution=outcome.failure)
-        selected = validate_tool_call(ToolCall(outcome.tool_name, outcome.candidate), value.capability, runtime)
-        return ToolArtifact(query_request=RegisteredCall(tool_name=selected.tool_name,
-            arguments=selected.arguments.model_dump(mode="json")))
-
-    artifact = await _phase(sessions, execution, value, generate, runtime=runtime)
-    if artifact.execution is not None:
-        return QueryOutcome(failure=artifact.execution)
-    return QueryOutcome(candidate=artifact.query_request.arguments,
-                              tool_name=artifact.query_request.tool_name)
-
-
-async def tool_phase(produce, *, sessions, call, task_id, candidate, tool_name, capability):
+async def tool_phase(produce, *, sessions, call, task_id, step_id, candidate, tool_name, capability):
     """保存或复用工具结果，可靠返回后才记录完成日志。"""
     execution, runtime = call.execution, call.runtime
     identity = execution.identity
     definition = tool_definition(tool_name)
     if definition.capability != capability:
         raise ValueError("Tool capability differs from the accepted task")
-    value = ToolOperationInput(investigation_id=identity.investigation_id, round_id=identity.round_id,
-        plan_id=identity.plan_id, task_id=task_id, operation_type=OperationType.TOOL_EXECUTION,
+    value = AgentOperationInput(investigation_id=identity.investigation_id, round_id=identity.round_id,
+        plan_id=identity.plan_id, task_id=task_id, step_id=step_id, operation_type=OperationType.TOOL_EXECUTION,
         capability=capability.value, tool_name=tool_name,
         candidate_request=candidate.model_dump(mode="json") if isinstance(candidate, BaseModel) else candidate,
         tool_limits={tool_name: definition.stage_limits(runtime)})
+    produced = False
     async def execute_tool():
+        nonlocal produced
+        produced = True
         # 结果与任务、请求及协议的对应关系由账本提交边界统一校验。
-        return ToolArtifact(execution=await produce())
+        return AgentArtifact(execution=await produce())
     if definition.approval is not None:
+        await execution.guard.before_step()
         from risk_platform.execution.actions import approval_gate, execute_approved
         action = await approval_gate(sessions, call, value, definition)
         async def execute_controlled():
-            return ToolArtifact(execution=await execute_approved(sessions, call, action, definition, produce))
+            nonlocal produced
+            produced = True
+            return AgentArtifact(execution=await execute_approved(sessions, call, action, definition, produce))
         artifact = await _phase(sessions, execution, value, execute_controlled, runtime=runtime,
             recover=execute_controlled, action_id=action.action_id)
     else:
         artifact = await _phase(sessions, execution, value, execute_tool, runtime=runtime)
     result = artifact.execution
+    # 以实际选定的产物为准；本地拒绝和失败不含远端数据，不需要网络才能复用。
+    if not produced and result.payload is not None and definition.authorize_reuse is not None:
+        async with asyncio.timeout(runtime.timeout_seconds):
+            await definition.authorize_reuse(runtime)
+        # 远端等待期间权限或运行权可能变化，返回数据前重验本地边界。
+        async with sessions.begin() as session:
+            await authorize_run(session, runtime)
+            await execution.guard.check(session)
+            access._check_registered_result(result, runtime)
     logger.info("tool_result", extra={
         "operation_key": operation_key(value), "tool_name": value.tool_name,
         "execution_id": result.execution_id, "task_id": result.task_id,
@@ -242,21 +303,37 @@ async def tool_phase(produce, *, sessions, call, task_id, candidate, tool_name, 
 # ① 构造本轮解释的阶段输入
 #    案件、轮次、计划、模型、Prompt 摘要、执行结果 ID
 #     ↓
-# ② 把 explain() 返回的 Observation 包装为 ToolArtifact
+# ② 把 explain() 返回的 Observation 包装为 AgentArtifact
 #    交给 _phase() 保存或复用
 #     ↓
 # ③ 从账本产物中取出 Observation，返回给节点
-async def observation_phase(produce, *, sessions, call, model_name, results, skill_materials=()):
+async def observation_phase(produce, *, sessions, call, model_name, results, agent_results, skill_materials=()):
     """保存或复用 Observation；记忆仍由 _phase 在提交事务中提取。"""
     execution, runtime = call.execution, call.runtime
     identity = execution.identity
-    value = ToolOperationInput(investigation_id=identity.investigation_id, round_id=identity.round_id,
-        plan_id=identity.plan_id, operation_type=OperationType.OBSERVATION, model_name=model_name,
+    from risk_platform.execution.agent_contracts import AgentResult
+    from risk_platform.workflow.persistence.contracts import operation_identity_key
+    task_refs = []
+    async with sessions() as session:
+        await authorize_run(session, runtime)
+        for item in agent_results:
+            outcome = item if isinstance(item, AgentResult) else AgentResult.model_validate(item)
+            key = operation_identity_key(identity.investigation_id, identity.round_id, identity.plan_id,
+                outcome.task_id, OperationType.AGENT_RESULT, step_id="result")
+            selection = await session.get(InvestigationRunSelectionRow, (identity.run_id, key))
+            if selection is None:
+                raise ledger.LedgerIntegrityError("解释输入缺少正式任务结果")
+            artifact = ledger.read_artifact(await session.get(ResultRow, selection.result_id))
+            if artifact.task_result != outcome:
+                raise ledger.LedgerIntegrityError("任务总结与正式结果不一致")
+            task_refs.append(selection.result_id)
+    value = AgentOperationInput(investigation_id=identity.investigation_id, round_id=identity.round_id,
+        plan_id=identity.plan_id, step_id="observation", task_refs=tuple(task_refs), operation_type=OperationType.OBSERVATION, model_name=model_name,
         prompt_version=hashlib.sha256((OBSERVATION_SYSTEM_PROMPT + TOKENIZER_SHA256 +
             json.dumps(skill_materials, ensure_ascii=False, sort_keys=True)).encode()).hexdigest(),
         execution_refs=tuple(r.execution_id for r in results))
     async def explain():
-        return ToolArtifact(observation=await produce())
+        return AgentArtifact(observation=await produce())
 
     artifact = await _phase(sessions, execution, value, explain, runtime=runtime)
     return artifact.observation

@@ -1,10 +1,21 @@
-"""告警与聊天的应用入口。调查执行统一委托 Runner，不维护第二套图或任务循环。"""
+"""告警与聊天的应用入口。调查执行统一委托 Runner，不维护第二套图或任务循环。
+是应用入口层：接收用户已经表达的意图，协调聊天、案件、调查执行和结果读取。
+前端请求
+    ↓
+api/routes/entrypoints.py
+接收 HTTP 参数，取得已认证用户 actor
+    ↓
+entrypoints.py 中的 EntryServices
+检查操作条件，协调数据库、ChatAgent 和 Runner
+    ↓
+聊天 / 调查工作流 / 工具 / 数据库
+"""
 import asyncio
 import json
 import math
 from risk_platform.core.observability import trace_chat, tag_chat_turn
 from pydantic import AwareDatetime, ConfigDict, Field, TypeAdapter
-from sqlalchemy import select
+from sqlalchemy import func, select
 from risk_platform.conversations import repository as chat_store
 from risk_platform.conversations.contracts import ChatResponse
 from risk_platform.memory.contracts import Identity, NonBlank
@@ -13,7 +24,8 @@ from risk_platform.conversations import context as chat_context
 from risk_platform.core.token_budget import ContextBudgetExceeded
 from risk_platform.workflow.contracts import MonitoringAlert, InitialPlanningInput, UserQuery
 from risk_platform.workflow.persistence import repository as ledger
-from risk_platform.workflow.persistence.contracts import InvestigationRecord, RoundRecord
+from risk_platform.workflow.persistence.contracts import InvestigationRecord, RoundRecord, AcceptedPlan
+from risk_platform.workflow.persistence.contracts import input_digest
 from risk_platform.workflow.persistence.models import InvestigationRow, RoundRow, AcceptedPlanRow, ResultRow
 from risk_platform.workflow.persistence.recovery_models import InvestigationRunRow, InvestigationRunSelectionRow
 from risk_platform.workflow.runtime import InvestigationResource, InvestigationAction
@@ -82,13 +94,32 @@ class EntryServices:
         return case_id
 
     async def _load_runtime(self, session, actor, case_id, *, execute):
+        """根据正式案件记录构建入口运行上下文，不调用模型或执行调查。
+
+        execute=True：绑定工具并检查继续执行权限；False：检查案件读取权限。
+        session 由调用方提供，本函数不自行开启或提交事务。
+        """
+        # 1．按主键取得案件数据库记录；此时尚未完成案件权限检查。
         row = await session.get(InvestigationRow, case_id)
+        # 第一轮是 Runner 的稳定恢复入口，用于定位原检查点。
+        # 不代表重新执行第一轮；实际当前轮次由检查点和正式后继关系确定。
         first_round = await session.scalar(select(RoundRow).where(
             RoundRow.investigation_id == case_id, RoundRow.round_number == 1))
+        # 案件或首轮缺失都无法构建入口上下文；权限是否允许仍由后面判断。
         if row is None or first_round is None:
             raise chat_store.ChatNotFoundError("案件不可访问")
+        # 2．核对已保存载荷的摘要，并解析为正式案件契约；这不是用户授权检查。
+
+#   两个参数分别是：
+# - row：刚从数据库查到的记录。
+# - InvestigationRecord：规定案件数据结构的 Pydantic 类，告诉函数“按什么格式读取”。
         record = ledger._read(row, InvestigationRecord)
+        # 3．执行时，根据当前用户和正式调查输入绑定工具及其依赖。
+        # 条件表达式：execute 为真才调用 tools_for；只读时使用空元组，不绑定工具。
         tools = tuple(self.tools_for(actor, record.planning_input)) if execute else ()
+        # 4．构建 Runtime，并检查案件／轮次关联、目标操作权限及工具绑定。
+        # authorize_resource 传入的是服务端授权函数，供检查调用，不是授权结果。
+        # 返回值供 Runner 或读取入口使用，不是模型输入，也不表示已取得运行锁。
         return await load_runtime_context(session, investigation_id=case_id, round_id=first_round.round_id,
             actor_id=actor, tools=tools, authorize_resource=self.authorize_resource,
             action=InvestigationAction.CONTINUE if execute else InvestigationAction.READ,
@@ -98,9 +129,9 @@ class EntryServices:
         async with self.sessions() as session:
             return await self._load_runtime(session, actor, case_id, execute=execute)
 
-    async def _run_case(self, actor, case_id):
+    async def _run_case(self, actor, case_id, *, control=None):
         runtime = await self._runtime(actor, case_id, execute=True)
-        return await self.runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
+        return await self.runner.ainvoke(context=InvestigationInvocation(runtime=runtime), control=control)
 
     async def inspect_action(self, action_id, *, actor):
         from risk_platform.execution import actions
@@ -119,19 +150,221 @@ class EntryServices:
 
     async def confirm_action(self, action_id, decision, *, actor):
         from risk_platform.execution import actions
+        from risk_platform.conversations.delegation import request_resume
         view = await actions.decide(self.sessions, action_id, actor=actor, authorize=self.authorize_resource,
-            digest=decision.digest, approved=decision.approved)
+            digest=decision.digest, approved=decision.approved, on_decision=request_resume)
         # 批准者只授予批准事实；原申请者仍必须有当前执行权限。
-        return await self._run_case(view["requested_by"], view["investigation_id"])
+        return await self.resume_investigation(view["investigation_id"], actor=view["requested_by"])
 
     async def resolve_action(self, action_id, resolution, *, actor):
         from risk_platform.execution import actions
+        from risk_platform.conversations.delegation import request_resume
         view = await actions.resolve(self.sessions, action_id, actor=actor,
-            authorize=self.authorize_resource, resolution=resolution)
-        return await self._run_case(view["requested_by"], view["investigation_id"])
+            authorize=self.authorize_resource, resolution=resolution, on_decision=request_resume)
+        return await self.resume_investigation(view["investigation_id"], actor=view["requested_by"])
 
     async def resume_investigation(self, case_id, *, actor):
+        await self._runtime(actor, case_id, execute=True)
+        from risk_platform.conversations.delegation import request_resume
+        async with self.sessions.begin() as session:
+            row = await request_resume(session, case_id)
+            if row is not None:
+                return {"delegation_id":row.delegation_id, "status":row.phase, "investigation_id":case_id}
         return await self._run_case(actor, case_id)
+
+    async def authorize_delegation_sources(self, session, actor, case_id, material):
+        """案件读取权与每个工具的数据范围分开检查，包括回报保存后的再次读取。"""
+        from dataclasses import replace
+        from risk_platform.workflow.persistence.models import OperationRow
+        from risk_platform.workflow.access import _check_registered_result
+        runtime = await self._load_runtime(session, actor, case_id, execute=False)
+        tools = tuple(self.tools_for(actor, runtime.investigation.planning_input))
+        rows = (await session.execute(select(ResultRow, OperationRow).join(OperationRow,
+            OperationRow.operation_key == ResultRow.operation_key).where(ResultRow.result_id.in_(material.result_ids),
+            OperationRow.investigation_id == case_id))).all()
+        if {row.result_id for row, _ in rows} != set(material.result_ids):
+            raise ledger.LedgerIntegrityError("回报引用缺失或不属于该案件")
+        contexts = {}
+        seen = {row.result_id for row, _ in rows}
+        # 将来源补入同一待检查列表；每个正式产物只处理一次。
+        for row, operation in rows:
+            artifact = ledger.read_artifact(row)
+            if artifact.execution is None:
+                # 总结与模型响应同样含有工具数据；授权沿正式关联展开，不能只检查外层案件。
+                value = ledger.read_operation(operation)
+                dependencies = select(ResultRow, OperationRow).join(OperationRow,
+                    OperationRow.operation_key == ResultRow.operation_key).where(
+                    OperationRow.investigation_id == case_id, OperationRow.operation_type == "TOOL_EXECUTION")
+                inherited = set()
+                if artifact.message is not None:
+                    plan = ledger._read(await session.get(AcceptedPlanRow, operation.plan_id), AcceptedPlan)
+                    task = next(t for t in plan.plan.tasks if t.task_id == operation.task_id)
+                    if task.resume_from:
+                        from risk_platform.workflow.subagent_history import history_chain
+                        chain = await history_chain(session, task.resume_from, investigation_id=case_id)
+                        inherited.update(chain[-1][3].execution_refs)
+                    dependencies = dependencies.where(((OperationRow.plan_id == operation.plan_id) &
+                        (OperationRow.task_id == operation.task_id)) | ResultRow.execution_id.in_(inherited))
+                else:
+                    dependencies = dependencies.where(ResultRow.execution_id.in_(value.execution_refs))
+                for dependency, dependency_operation in (await session.execute(dependencies)).all():
+                    if artifact.message is not None and dependency.execution_id not in inherited:
+                        # model-N 只见过 tool-0 到 tool-(N-1)，不把后续工具结果算作它的来源。
+                        if int(dependency_operation.step_id.removeprefix("tool-")) >= int(operation.step_id.removeprefix("model-")):
+                            continue
+                    if dependency.result_id not in seen:
+                        rows.append((dependency, dependency_operation))
+                        seen.add(dependency.result_id)
+                if artifact.message is None:
+                    found = {item.execution_id for item, op in rows}
+                    if not set(value.execution_refs) <= found:
+                        raise ledger.LedgerIntegrityError("总结依赖的正式执行记录缺失")
+                continue
+            if operation.round_id not in contexts:
+                round_row = await session.get(RoundRow, operation.round_id)
+                contexts[operation.round_id] = replace(runtime, round=ledger._read(round_row, RoundRecord), tools=tools)
+                from risk_platform.workflow.runtime import check_runtime
+                check_runtime(contexts[operation.round_id], InvestigationAction.READ)
+            _check_registered_result(artifact.execution, contexts[operation.round_id])
+            # 让后续事务外的远端授权也检查展开后的来源。
+            status = dict(tool_name=artifact.execution.tool_name, status=artifact.execution.status.value)
+            if not any((item["tool_name"], item["status"]) == (status["tool_name"], status["status"]) for item in material.execution_statuses):
+                material.execution_statuses.append(status)
+
+    async def authorize_delegation_remote(self, actor, case_id, material):
+        """网络检查单独执行，不持有工作领取行锁。"""
+        names = {item["tool_name"] for item in material.execution_statuses if item["status"] == "SUCCEEDED"}
+        checks = set(filter(None, (tool_definition(name).authorize_reuse for name in names)))
+        if checks:
+            from dataclasses import replace
+            runtime = await self._runtime(actor, case_id, execute=False)
+            runtime = replace(runtime, tools=tuple(self.tools_for(actor, runtime.investigation.planning_input)))
+            async with asyncio.timeout(self.timeout_seconds):
+                for check in checks:
+                    await check(runtime)
+
+    async def _read_delegation_report(self, session, actor, case_id, work, report):
+        """列表展示与聊天追问共用固定材料核验和来源授权。"""
+        from risk_platform.conversations.delegation import DelegationMaterial
+        material = DelegationMaterial.model_validate_json(work.material)
+        if input_digest(material) != work.material_digest or report.material_digest != work.material_digest:
+            raise ledger.LedgerIntegrityError("回报材料摘要不一致")
+        if material.investigation_id != case_id:
+            raise ledger.LedgerIntegrityError("回报材料案件关联不一致")
+        await self.authorize_delegation_sources(session, actor, case_id, material)
+        return dict(role="assistant", report_id=report.report_id, answer=report.answer,
+            sources=material.result_ids, created_at=report.created_at), material
+
+    async def delegation_material(self, actor, case_id, question, outcome):
+        from risk_platform.conversations.delegation import DelegationMaterial
+        async with self.sessions() as session:
+            await self._load_runtime(session, actor, case_id, execute=False)
+            rows = list(await session.scalars(select(ResultRow).join(InvestigationRunSelectionRow,
+                InvestigationRunSelectionRow.result_id == ResultRow.result_id).join(InvestigationRunRow,
+                InvestigationRunRow.run_id == InvestigationRunSelectionRow.run_id).where(
+                InvestigationRunRow.investigation_id == case_id).order_by(ResultRow.result_id)))
+            observations, statuses = [], []
+            for row in rows:
+                artifact = ledger.read_artifact(row)
+                if artifact.observation is not None:
+                    observations.append(dict(result_id=row.result_id, observation=artifact.observation.model_dump(mode="json")))
+                if artifact.execution is not None:
+                    result = artifact.execution
+                    statuses.append(dict(result_id=row.result_id, execution_id=result.execution_id,
+                        task_id=result.task_id, tool_name=result.tool_name, status=result.status.value))
+            value = DelegationMaterial(investigation_id=case_id, question=question, outcome=outcome,
+                observations=observations, execution_statuses=statuses, result_ids=[row.result_id for row in rows])
+            await self.authorize_delegation_sources(session, actor, case_id, value)
+            return value
+
+    async def investigation_report(self, actor, conversation_id, case_id):
+        from risk_platform.conversations.delegation import DelegationRow, DelegationReportRow
+        from risk_platform.conversations.models import ChatTurnRow, EntryDecisionRow, ConversationRow
+        chat_store.authorize(self.authorize_conversation, actor, "chat:read", conversation_id)
+        async with self.sessions() as session:
+            conversation = await session.get(ConversationRow, conversation_id)
+            if conversation is None or conversation.owner_id != actor:
+                raise chat_store.ChatNotFoundError("会话不可访问")
+            await self._load_runtime(session, actor, case_id, execute=False)
+            pair = (await session.execute(select(DelegationRow, DelegationReportRow).join(
+                DelegationReportRow, DelegationReportRow.delegation_id == DelegationRow.delegation_id).join(
+                ChatTurnRow, ChatTurnRow.turn_id == DelegationRow.turn_id).join(
+                EntryDecisionRow, EntryDecisionRow.turn_id == DelegationRow.turn_id).where(
+                ChatTurnRow.actor_id == actor, ChatTurnRow.conversation_id == conversation_id,
+                EntryDecisionRow.investigation_id == case_id))).one_or_none()
+            if pair is None:
+                return None
+            work, report = pair
+            message, material = await self._read_delegation_report(session, actor, case_id, work, report)
+        await self.authorize_delegation_remote(actor, case_id, material)
+        async with self.sessions() as session:
+            chat_store.authorize(self.authorize_conversation, actor, "chat:read", conversation_id)
+            conversation = await session.get(ConversationRow, conversation_id)
+            if conversation is None or conversation.owner_id != actor:
+                raise chat_store.ChatNotFoundError("会话不可访问")
+            await self.authorize_delegation_sources(session, actor, case_id, material)
+        return dict(report_id=message["report_id"], investigation_id=case_id, question=material.question,
+            answer=message["answer"], result_ids=material.result_ids)
+
+    async def delegations(self, conversation_id, *, actor, after_id="", limit=50):
+        """轮询返回独立助手回报，不伪造用户轮次，不进入普通会话摘要。"""
+        from risk_platform.conversations.delegation import DelegationRow, DelegationReportRow, association
+        from risk_platform.conversations.models import ChatTurnRow, ConversationRow
+        chat_store.authorize(self.authorize_conversation, actor, "chat:read", conversation_id)
+        async with self.sessions() as session:
+            conversation = await session.get(ConversationRow, conversation_id)
+            if conversation is None or conversation.owner_id != actor:
+                raise chat_store.ChatNotFoundError("会话不可访问")
+            rows = list((await session.execute(select(DelegationRow, DelegationReportRow).join(ChatTurnRow,
+                ChatTurnRow.turn_id == DelegationRow.turn_id).outerjoin(DelegationReportRow,
+                DelegationReportRow.delegation_id == DelegationRow.delegation_id).where(
+                ChatTurnRow.conversation_id == conversation_id, DelegationRow.delegation_id > after_id)
+                .order_by(DelegationRow.delegation_id).limit(limit))).all())
+            values, remote_checks = [], []
+            for row, report in rows:
+                _, _, case_id, _ = await association(session, row)
+                await self._load_runtime(session, actor, case_id, execute=False)
+                value = dict(delegation_id=row.delegation_id, investigation_id=case_id,
+                    status=row.phase, cancel_requested=row.cancel_requested, error=row.error)
+                if report is not None:
+                    value["message"], material = await self._read_delegation_report(session, actor, case_id, row, report)
+                    remote_checks.append((case_id, material))
+                values.append(value)
+        for case_id, material in remote_checks:
+            await self.authorize_delegation_remote(actor, case_id, material)
+        if remote_checks:
+            # 所有网络等待完成后统一复核，避免检查后面的回报时漏掉前面已撤销的权限。
+            async with self.sessions() as session:
+                chat_store.authorize(self.authorize_conversation, actor, "chat:read", conversation_id)
+                conversation = await session.get(ConversationRow, conversation_id)
+                if conversation is None or conversation.owner_id != actor:
+                    raise chat_store.ChatNotFoundError("会话不可访问")
+                for case_id, material in remote_checks:
+                    await self.authorize_delegation_sources(session, actor, case_id, material)
+        return values
+
+    async def update_delegation(self, identity, *, actor, operation):
+        from risk_platform.conversations.delegation import DelegationRow, association
+        from sqlalchemy import func
+        async with self.sessions.begin() as session:
+            row = await session.get(DelegationRow, identity, with_for_update=True)
+            if row is None:
+                raise chat_store.ChatNotFoundError("委派不存在")
+            owner, conversation, case_id, _ = await association(session, row)
+            if owner != actor:
+                raise chat_store.ChatNotFoundError("委派不可访问")
+            chat_store.authorize(self.authorize_conversation, actor, "chat:send", conversation)
+            await self._load_runtime(session, actor, case_id, execute=operation == "cancel")
+            if operation == "cancel":
+                if row.phase not in {"REPORT", "REPORT_FAILED", "DONE"}:
+                    row.cancel_requested = True
+                    if row.phase in {"WAITING_APPROVAL", "WAITING_VERIFICATION"}:
+                        row.phase = "RUN"
+            elif operation == "retry-report" and row.phase == "REPORT_FAILED":
+                row.phase, row.report_attempts, row.available_at, row.error = "REPORT", 0, func.now(), None
+            else:
+                raise chat_store.ChatConflictError("当前状态不能执行此操作")
+            return dict(delegation_id=identity, status=row.phase, cancel_requested=row.cancel_requested)
 
     async def download_report(self, action_id, *, actor):
         import hashlib
@@ -235,6 +468,38 @@ class EntryServices:
                 turns = (await chat_store.history_turns(session, conversation_id, actor,
                     after_turn=previous.through_turn_number if previous else 0, include_reads=True))["turns"]
                 memory_index = await personal.catalogue(session, actor, for_model=True)
+            investigation_report = (await self.investigation_report(actor, conversation_id, request.investigation_id)
+                                    if request.investigation_id else None)
+            from risk_platform.core.token_budget import request_tokens
+            report_tokens = request_tokens([investigation_report]) if investigation_report else 0
+            async def read_investigation(result_id, start, budget):
+                from risk_platform.workflow.observation import result_page
+                from risk_platform.conversations.delegation import DelegationMaterial
+                if investigation_report is None or result_id not in investigation_report["result_ids"]:
+                    raise PermissionError("只能读取当前回报的正式来源")
+                source = DelegationMaterial(investigation_id=request.investigation_id, question=request.message,
+                    outcome="COMPLETED", observations=[], execution_statuses=[], result_ids=[result_id])
+                async with self.sessions() as session:
+                    await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation)
+                    await self.authorize_delegation_sources(session, actor, request.investigation_id, source)
+                    row = await session.get(ResultRow, result_id)
+                    artifact = ledger.read_artifact(row)
+                    if artifact.execution is not None:
+                        source.execution_statuses = [dict(tool_name=artifact.execution.tool_name, status=artifact.execution.status.value)]
+                        response = dict(result_id=result_id, historical_not_current=True,
+                            **result_page(artifact.execution, start_item=start, max_tokens=max(1,budget-256)))
+                    else:
+                        if start:
+                            raise ValueError("非执行产物没有后续结果项")
+                        value = artifact.model_dump(mode="json")
+                        if request_tokens([value]) > budget-256:
+                            raise ContextBudgetExceeded("正式产物超过剩余读取预算")
+                        response = dict(result_id=result_id, historical_not_current=True, artifact=value)
+                await self.authorize_delegation_remote(actor, request.investigation_id, source)
+                async with self.sessions() as session:
+                    await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation)
+                    await self.authorize_delegation_sources(session, actor, request.investigation_id, source)
+                return response
             # 先提供个人笔记目录；正文由本次模型按需读取，身份不进入模型参数。
             async def read_memory(note_id):
                 async with self.sessions() as session:
@@ -304,19 +569,21 @@ class EntryServices:
                 history, summary = await chat_context.compact_history(self.sessions, actor=actor,
                     turn_id=turn_id, request=request, agent=self.chat_agent, authorize=self.authorize_conversation,
                     previous=latest, turns=remaining, memory_index=memory_index, compaction_budget=compaction_budget,
-                    reserve_tokens=reserve, history_reader=True)
+                    reserve_tokens=reserve + report_tokens, history_reader=True)
                 from risk_platform.conversations.agent import entry_request
                 return entry_request(request.message, history=history, summary=summary, memory_index=memory_index,
-                    investigation_id=request.investigation_id, model_id=request.model_id, history_reader=True)[0]
+                    investigation_id=request.investigation_id, model_id=request.model_id, history_reader=True,
+                    investigation_report=investigation_report)[0]
             async with asyncio.timeout(self.timeout_seconds):
                 history, summary = await chat_context.compact_history(self.sessions, actor=actor,
                     turn_id=turn_id, request=request, agent=self.chat_agent, authorize=self.authorize_conversation,
                     previous=previous, turns=turns, memory_index=memory_index,
-                    compaction_budget=compaction_budget, history_reader=True)
+                    compaction_budget=compaction_budget, history_reader=True, reserve_tokens=report_tokens)
                 decision = await self.chat_agent.decide(request.message,
                     history=history, summary=summary, memory_index=memory_index, read_memory=read_memory,
                     investigation_id=request.investigation_id, model_id=request.model_id,
-                    read_history=read_history, record_read=record_read, fit_history=fit_history)
+                    read_history=read_history, record_read=record_read, fit_history=fit_history,
+                    investigation_report=investigation_report, read_investigation=read_investigation)
             # 结果有两种结构：
             # - 工具调用：工具名称、参数、目标案件、目标模型。
             # - 普通回答：回答正文与可选记忆候选。
@@ -340,10 +607,14 @@ class EntryServices:
                 return await actions.state(session, turn)
         async with self.sessions.begin() as session:
             turn = await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation, write=True)
+            if request.investigation_id is not None:
+                await self._load_runtime(session, actor, request.investigation_id, execute=False)
+                if investigation_report is not None:
+                    await self.investigation_report(actor, conversation_id, request.investigation_id)
             await actions.save_decision(session, turn, request, decision, rejection=rejection)
             view = await actions.state(session, turn)
         from risk_platform.conversations.contracts import ChatDraft
-        if isinstance(decision, ChatDraft) and decision.memory_candidate:
+        if isinstance(decision, ChatDraft) and decision.memory_candidate and request.investigation_id is None:
             try:
                 async with asyncio.timeout(min(12, self.timeout_seconds)):
                     await personal.maintenance(self.sessions, actor, turn_id, self.chat_agent,
@@ -356,6 +627,9 @@ class EntryServices:
     async def _authorize_entry_result(self, session, actor, view):
         if view.result is not None and view.result.investigation_id is not None:
             await self._load_runtime(session, actor, view.result.investigation_id, execute=False)
+            from risk_platform.conversations.contracts import ChatDraft
+            if isinstance(view.decision, ChatDraft):
+                await self.investigation_report(actor, view.conversation_id, view.result.investigation_id)
 
     async def inspect_entry(self, turn_id, *, actor):
         """即使响应丢失，也可按原 turn 定位调用与预分配案件；不重新执行。"""
@@ -377,21 +651,17 @@ class EntryServices:
             view = await actions.state(session, turn)
             await self._authorize_entry_result(session, actor, view)
             return view
-# turn_id：执行哪一次聊天请求对应的调用
+
     async def execute_entry(self, turn_id, *, actor):
-        """只推进已登记、已过 Gate 的单个调用；STARTED/终态直接返回，不盲目重试。"""
-        import json
+        """只推进已登记、已过 Gate 的单个调用；STARTED/终态直接返回，不盲目重试。
+        找到某次聊天已经保存的工具请求，判断能不能执行，然后选择“登记后台调查”或“同步查询进度”，最后保存这次入口操作的结果。"""
         from risk_platform.conversations import action_repository as actions
         from risk_platform.conversations.models import EntryDecisionRow
         from risk_platform.conversations.contracts import ToolInvocation
         async with self.sessions.begin() as session:
-#   turn = await actions.owned_turn里检查：
-# - 这条聊天请求是否存在。
-# - 会话和请求是否属于当前用户。
-# - 用户是否仍有 chat:read、`chat:send` 权限。
-# - 是否属于新的入口协议。
             turn = await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation, write=True)
             row = await session.get(EntryDecisionRow, turn_id, with_for_update=True)
+            # with_for_update=True 表示取得数据库行锁：另一个请求如果也想锁定修改同一条决定，需要等待当前事务结束。
             if row is None:
                 raise chat_store.ChatConflictError("入口决策尚未可靠登记")
             decision = actions.read_decision(row, turn)
@@ -399,10 +669,14 @@ class EntryServices:
                 view = await actions.state(session, turn)
                 await self._authorize_entry_result(session, actor, view)
                 return view
+#  普通聊天回答不能进入工具执行流程。
+# 注意：进度查询可以直接进入 READY；启动调查需要用户确认后才能进入 READY。
             if row.status != "READY" or not isinstance(decision, ToolInvocation):
                 raise chat_store.ChatConflictError("入口调用尚未获得确认")
 
             # 聊天权限和案件权限是分开的。
+            # 进度查询不需要权限，因为可以直接查询。
+            # 启动调查需要权限，因为需要用户确认。
             if decision.name == "get_investigation_progress":
                 await self._load_runtime(session, actor, row.investigation_id, execute=False)
             else:
@@ -410,26 +684,35 @@ class EntryServices:
                     chat_store.stable_id("round-", row.investigation_id, 1), decision.arguments.model_id)
                 for action in ("investigation:create", InvestigationAction.READ.value, InvestigationAction.CONTINUE.value):
                     self._resource_permission(actor, action, resource)
+            # 启动调查分支：登记后台工作后返回
+            if decision.name == "start_investigation":
+                from risk_platform.conversations.delegation import enqueue
+                source = self._planning_source(actor, user_query=UserQuery(
+                    query=json.loads(row.request_payload)["message"], model_id=decision.arguments.model_id))
+                await self._create_case(actor, row.investigation_id, source)
+                await actions.start(session, turn)
+                await enqueue(session, turn_id)
+#                 分别是：
+# 1. _create_case()：按稳定 ID 创建或核验案件。
+# 2. actions.start()：将入口动作从 READY 改为 STARTED，记录开始时间。
+# 3. enqueue()：向 PostgreSQL 登记委派工作。
+# 这里的 enqueue() 不是直接往 Redis 发消息。Celery 扫描器后续读取这条可靠登记，再投递队列任务。
+                # 接受委派与原问答结束同时提交；队列不可用时扫描器仍可找回工作。
+                await actions.finish(session, turn, ChatResponse(conversation_id=turn.conversation_id,
+                    turn_id=turn_id, status="SUCCEEDED", investigation_id=row.investigation_id,
+                    answer=f"调查已接受，案件 ID：{row.investigation_id}。调查将在后台执行，完成后回报到本会话。"))
+                return await actions.state(session, turn)
+            # 查询进度分支：先领取，再到事务外查询
             row, claimed = await actions.start(session, turn)
             if not claimed:
                 raise chat_store.ChatConflictError("调用已被其他执行者领取")
             conversation_id, case_id = turn.conversation_id, row.investigation_id
-            message = json.loads(row.request_payload)["message"]
-        # STARTED 已提交；下面调用原服务和原 Runner，没有新任务循环。
+        # 进度读取仍同步完成；调查执行已经在上面的接受事务中交给后台。
         result_case = None
         uncertain = False
         try:
-            if decision.name == "get_investigation_progress":
-                # 查询案件进度：
-                answer = await self._progress(actor, case_id)
-                result_case = case_id
-            else:
-                #把用户消息和选定模型转换成调查输入。当前这里明确只提供知识检索能力
-                source = self._planning_source(actor,
-                    user_query=UserQuery(query=message, model_id=decision.arguments.model_id))
-                result_case = await self._create_case(actor, case_id, source)
-                await self._run_case(actor, case_id)
-                answer = await self._progress(actor, case_id)
+            answer = await self._progress(actor, case_id)
+            result_case = case_id
             response = ChatResponse(conversation_id=conversation_id, turn_id=turn_id,
                 status="SUCCEEDED",answer=answer,investigation_id=result_case)
         except Exception as error:
@@ -440,13 +723,7 @@ class EntryServices:
             response = ChatResponse(conversation_id=conversation_id,turn_id=turn_id,status="FAILED",
                 answer="本次入口调用未完成；请按原 turn 查询关联案件，不能换请求身份重复启动。",
                 investigation_id=result_case,error_code=code)
-        # 若此处崩溃/被取消/授权撤销，STARTED 和稳定案件关联仍在；调用者可以 inspect，不能自动重跑。
-#  这里重新检查当前聊天权限，然后原子保存：
-# - 动作最终状态。
-# - 最终聊天响应。
-# - 关联案件 ID。
-# 最后 state() 读取这些记录，返回给调用方。
-# 如果进程在执行中退出，或者最后保存结果失败，数据库可能仍显示 STARTED。当前函数不会自动重跑，需要通过原 turn_id 查询关联案件并核实。
+        # 外部等待后重新鉴权，响应与动作状态同时提交。
         async with self.sessions.begin() as session:
             turn = await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation, write=True)
             await actions.finish(session, turn, response, uncertain=uncertain)

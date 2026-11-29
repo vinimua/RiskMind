@@ -47,6 +47,12 @@ class ReadChatHistoryRequest(MemoryContract):
         return self
 
 
+class ReadInvestigationResultRequest(MemoryContract):
+    """只能补读当前案件回报列出的正式结果。"""
+    result_id: Identity
+    start_item: int = Field(default=0, ge=0, strict=True)
+
+
 class ProgressReadArguments(MemoryContract):
     """模型只能指定查询对象，不能填写 actor、权限或运行状态。"""
     investigation_id: Identity

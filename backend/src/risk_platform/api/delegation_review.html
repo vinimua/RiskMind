@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RiskMind 会话委派审阅</title>
+<style>
+body{max-width:960px;margin:32px auto;padding:0 20px;font:16px/1.6 system-ui;background:#f6f7fa;color:#202532}
+label{display:block;margin:12px 0}input,textarea{box-sizing:border-box;width:100%;padding:9px;border:1px solid #bdc5d2;border-radius:5px}
+button{padding:8px 16px;margin:5px 8px 5px 0;cursor:pointer}article{background:white;padding:18px;margin:18px 0;border:1px solid #d9deea;border-radius:8px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}#notice{color:#943c18}small{color:#586579}
+</style>
+<h1>会话调查与回报</h1>
+<p>确认后后台执行；调查结果作为独立助手消息回到原会话。凭证仅保留在本页内存中。</p>
+<label>Bearer Token<input id="token" type="password" autocomplete="off"></label>
+<label>会话 ID（第一次发送可留空）<input id="conversation"></label>
+<label>新调查的模型 ID<input id="model"></label>
+<label>消息<textarea id="message" rows="3"></textarea></label>
+<button id="send">发送消息</button><button id="poll">开始轮询回报</button>
+<p id="notice" role="status"></p><div id="turn"></div><div id="reports"></div>
+<script>
+const $ = id => document.getElementById(id);
+let timer;
+async function api(path, body) {
+  const response = await fetch(path, {method:body === undefined ? 'GET' : 'POST',
+    headers:{Authorization:'Bearer '+$('token').value,'Content-Type':'application/json'},
+    body:body === undefined ? undefined : JSON.stringify(body)});
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.detail || '请求失败：'+response.status);
+  return value;
+}
+function showError(error) { $('notice').textContent = error.message; }
+async function send(investigationId) {
+  const body = {request_id:crypto.randomUUID(),message:$('message').value};
+  if ($('conversation').value) body.conversation_id = $('conversation').value;
+  if (investigationId) body.investigation_id = investigationId;
+  else if ($('model').value) body.model_id = $('model').value;
+  renderTurn(await api('/chat/messages', body));
+}
+function button(text, action) {
+  const node = document.createElement('button'); node.textContent = text;
+  node.onclick = () => action().catch(showError); return node;
+}
+function renderTurn(view) {
+  $('conversation').value = view.conversation_id;
+  $('turn').replaceChildren();
+  const text = document.createElement('pre');
+  text.textContent = view.result?.answer || '状态：'+view.status;
+  $('turn').append(text);
+  if (view.status === 'PENDING_CONFIRMATION') {
+    const proposal = document.createElement('pre');
+    proposal.textContent = JSON.stringify(view.decision, null, 2); $('turn').append(proposal);
+    for (const approved of [true,false]) $('turn').append(button(approved ? '确认启动调查' : '拒绝', async () => {
+      renderTurn(await api('/chat/turns/'+encodeURIComponent(view.turn_id)+'/confirmation', {
+        invocation_id:view.invocation_id,decision_digest:view.decision_digest,confirmed:approved}));
+      await refresh();
+    }));
+  }
+}
+async function refresh() {
+  if (!$('conversation').value) return;
+  // 每次重新查询状态；不能只按新 ID 拉取，否则会漏掉同一委派的状态变化。
+  const values = []; let after = '';
+  do {
+    const page = await api('/chat/conversations/'+encodeURIComponent($('conversation').value)+
+      '/delegations?limit=100&after_id='+encodeURIComponent(after));
+    values.push(...page);
+    if (page.length < 100) break;
+    after = page[page.length-1].delegation_id;
+  } while (true);
+  $('reports').replaceChildren();
+  for (const work of values) {
+    const card = document.createElement('article');
+    const heading = document.createElement('h2'); heading.textContent = work.investigation_id;
+    const status = document.createElement('p');
+    status.textContent = work.status+(work.cancel_requested ? ' · 已请求取消' : '')+(work.error ? ' · '+work.error : '');
+    card.append(heading,status);
+    if (work.message) {
+      const answer = document.createElement('pre'); answer.textContent = work.message.answer; card.append(answer);
+      const sources = document.createElement('small'); sources.textContent = '正式来源：'+work.message.sources.join('、'); card.append(sources);
+      card.append(button('发送上方消息作为此案件的追问', () => send(work.investigation_id)));
+    }
+    if (['RUN','WAITING_APPROVAL','WAITING_VERIFICATION'].includes(work.status)) {
+      card.append(button('请求取消后续工作', async () => {
+        await api('/chat/delegations/'+work.delegation_id+'/cancel', {}); await refresh();
+      }));
+    }
+    if (work.status === 'REPORT_FAILED') card.append(button('仅重试回报', async () => {
+      await api('/chat/delegations/'+work.delegation_id+'/retry-report', {}); await refresh();
+    }));
+    if (work.status === 'FAILED') card.append(button('修复后恢复调查', async () => {
+      await api('/investigations/'+encodeURIComponent(work.investigation_id)+'/resume', {}); await refresh();
+    }));
+    $('reports').append(card);
+  }
+  $('notice').textContent = '已刷新 '+new Date().toLocaleTimeString();
+}
+$('send').onclick = () => send().catch(showError);
+$('poll').onclick = () => {
+  clearInterval(timer); refresh().catch(showError);
+  timer = setInterval(() => refresh().catch(showError), 3000);
+};
+</script>
+</html>

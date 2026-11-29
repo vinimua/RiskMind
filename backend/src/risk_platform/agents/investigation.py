@@ -1,16 +1,14 @@
-"""单一 Investigation Agent：初始规划与知识查询构造，不直接执行工具。"""
+"""调查主 Agent 负责规划与解释；任务工具循环由所选子 Agent 执行。"""
 
 import json
 from pathlib import Path
 
 from openai import OpenAI
-from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
-from risk_platform.core.observability import observe_generation, record_usage, record_langchain_usage
+from risk_platform.core.observability import observe_generation, record_usage
 
 from risk_platform.agents.prompts import (
     INITIAL_PLANNING_SYSTEM_PROMPT,
-    KNOWLEDGE_QUERY_SYSTEM_PROMPT,
     OBSERVATION_SYSTEM_PROMPT,
     build_initial_planning_context,
 )
@@ -28,7 +26,8 @@ class _InitialTaskDraft(BaseModel):
 
     objective: str
     expected_result: str
-    capability: CapabilityType = CapabilityType.KNOWLEDGE_RETRIEVAL
+    agent_name: str
+    resume_agent_id: str | None = None
     skill_refs: tuple[SkillMaterialRef, ...] = ()
 
 
@@ -40,7 +39,8 @@ class _InitialPlanDraft(BaseModel):
 
 
 def initial_planning_request(planning_input, *, memory_context=None, previous_observations=(),
-                             previous_tasks=(), remaining_task_budget=None, skill_catalogue=(), skill_messages=()):
+                             previous_tasks=(), remaining_task_budget=None, skill_catalogue=(), skill_messages=(), agent_catalogue,
+                             resumable_agents=()):
     """规划预算预检与实际模型调用使用同一份输入组装。"""
     from risk_platform.execution.tools import TOOL_DEFINITIONS
     supported = {d.capability for d in TOOL_DEFINITIONS.values()}
@@ -68,6 +68,11 @@ def initial_planning_request(planning_input, *, memory_context=None, previous_ob
         context_payload["historical_memory"] = model_context(memory_context)
     from langchain_core.utils.function_calling import convert_to_openai_tool
     from risk_platform.agents.skills import read_skill, read_execution_result, PLANNING_SKILL_PROMPT
+    context_payload["available_agents"] = [{"name": d["name"], "description": d["description"]} for d in agent_catalogue]
+    context_payload["resumable_agents"] = [{k: item[k] for k in ("agent_id", "agent_name", "objective", "status")}
+                                           for item in resumable_agents]
+    context_payload["task_output_rule"] = "每个任务必须填写 agent_name，选择 available_agents 中的执行者；不要输出 capability 或 agent_definition。"
+    context_payload["task_output_rule"] += "继续既有工作时填写目录中的 resume_agent_id；独立任务留空，不能自行编造实例身份。"
     context_payload["available_skills"] = [
         {"name": item["name"], "description": item["description"]} for item in skill_catalogue]
     messages = [
@@ -85,16 +90,22 @@ class InvestigationAgent:
         self.client = client
         self.model = model
         self.tool_model = tool_model
+        from risk_platform.agents.subagents import load_definitions
+        from risk_platform.execution.tools import TOOL_DEFINITIONS
         self.skill_directory = skill_directory if skill_directory is not None else SkillDirectory(Path(__file__).with_name("skill_library"))
+        self.definitions = load_definitions(Path(__file__).with_name("definitions"),
+            tool_names=TOOL_DEFINITIONS, skill_names={s["name"] for s in self.skill_directory.snapshot()},
+            model_names={model})
 
     @observe_generation("knowledge-observation")
-    def observe_round(self, plan, results, *, planning_input=None, previous_observations=(), available_capabilities=(), skill_materials=()):
+    def observe_round(self, plan, results, *, planning_input=None, previous_observations=(), available_capabilities=(), skill_materials=(), agent_results=()):
         """只解释本轮真实结果；系统会再次校验所有引用，不赋予当前根因结论资格。"""
         from risk_platform.workflow.observation import ObservationDraft, build_observation_input, project_tool_results
         from risk_platform.core.token_budget import request_tokens, check_request_budget
 
         payload = build_observation_input(plan, results, planning_input=planning_input,
             previous_observations=previous_observations, available_capabilities=available_capabilities)
+        payload["agent_results"] = [r.model_dump(mode="json") if hasattr(r, "model_dump") else r for r in agent_results]
         payload["method_materials_not_case_evidence"] = list(skill_materials)
         messages = [{"role":"system", "content":OBSERVATION_SYSTEM_PROMPT},
                     {"role":"user", "content":json.dumps(payload, ensure_ascii=False)}]
@@ -126,71 +137,19 @@ class InvestigationAgent:
                     raise ValueError("模型引用了未提供的工具结果项")
         return draft
 
-    def formulate_tool_call(self, task, planning_input, *, goal, tools: list[StructuredTool], tool_limits, memory_context=None, skill_materials=(), definition_messages=None):
-        """只看到本任务已绑定工具的公开声明与参数限制，不接受可信运行对象。"""
-        from risk_platform.execution.tools import parse_tool_choice, required_tool_options
-        names = tuple(tool.name for tool in tools)
-        if not names or len(names) != len(set(names)):
-            raise ValueError("必须明确提供当前任务可用的工具")
-        # goal 和 objective：整体目标与当前任务
-        payload = {
-            "investigation_context": json.loads(build_initial_planning_context(planning_input)),
-            "goal": goal,
-            "objective": f"{task.objective}\n需要获取的信息：{task.expected_result}",
-            "tool_limits": tool_limits,
-            "method_materials_not_case_evidence": list(skill_materials),
-        }
-        if memory_context is not None:
-            from risk_platform.memory.context import model_context
-            payload["historical_memory"] = model_context(memory_context)
-        if definition_messages is not None:
-            from risk_platform.execution.metrics import DefinitionRequest
-            from langchain_core.utils.function_calling import convert_to_openai_tool
-            declaration = convert_to_openai_tool(DefinitionRequest)
-            declaration["function"].update(name="list_metric_definitions",
-                description="读取当前模型指标口径、分组和精确窗口；查询前必须先读。")
-            tools = [*tools, declaration]
-        tool_model = self.tool_model.bind_tools(tools, **required_tool_options())
-        messages = [
-            ("system", KNOWLEDGE_QUERY_SYSTEM_PROMPT),
-            ("human", json.dumps(payload, ensure_ascii=False)),
-        ]
-        if definition_messages is not None:
-            from risk_platform.execution.metrics import QUERY_INSTRUCTIONS
-            messages.extend([{"role":"system", "content":QUERY_INSTRUCTIONS}, *definition_messages])
-        from risk_platform.core.token_budget import check_request_budget
-        from langchain_core.utils.function_calling import convert_to_openai_tool
-        declarations = [convert_to_openai_tool(t) for t in tools]
-        check_request_budget(dict(messages=messages, tools=declarations), input_limit=24000,
-                             context_window=32768, output_tokens=4096, safety_tokens=1024)
-        response = tool_model.invoke(messages, max_tokens=4096)
-        record_langchain_usage(response)
-        if (definition_messages is not None and len(response.tool_calls) == 1
-                and response.tool_calls[0]["name"] == "list_metric_definitions"):
-            if response.invalid_tool_calls or response.response_metadata.get("finish_reason") != "tool_calls":
-                raise ValueError("指标目录请求不完整")
-            return response.tool_calls[0]
-        return parse_tool_choice(response, task.capability, allowed_names=names)
-
-# | 参数 | 含义 | 例子 |
-# |---|---|---|
-# | `planning_input` | 原始调查问题或告警，以及可用能力 | 调查 credit-v3 的 PSI 异常 |
-# | `memory_context` | 本次选中的历史记忆 | 以前调查过的相关情况 |
-# | `previous_observations` | 此前各轮已提交的发现和未解决问题 | 尚不知道特征版本是否发生变化 |
-# | `previous_tasks` | 以前实际执行过的任务和结果摘要 | 已检索标签规范，但零命中 |
-# | `remaining_task_budget` | 还能安排多少个任务 | 最多再安排 4 个任务 |
     def initial_plan(
         self,
         planning_input: InitialPlanningInput,
         *, memory_context=None, previous_observations=(), previous_tasks=(), remaining_task_budget=None,
-        skill_catalogue=(), skill_messages=(),
+        skill_catalogue=(), skill_messages=(), agent_catalogue, resumable_agents=(),
     ) -> InvestigationPlan | dict:
         """使用当前已注册且可用的能力生成候选调查任务。"""
 
         from risk_platform.core.token_budget import check_request_budget
         messages, declarations = initial_planning_request(planning_input, memory_context=memory_context,
             previous_observations=previous_observations, previous_tasks=previous_tasks,
-            remaining_task_budget=remaining_task_budget, skill_catalogue=skill_catalogue, skill_messages=skill_messages)
+            remaining_task_budget=remaining_task_budget, skill_catalogue=skill_catalogue, skill_messages=skill_messages,
+            agent_catalogue=agent_catalogue, resumable_agents=resumable_agents)
         check_request_budget(dict(messages=messages, tools=declarations), input_limit=24000,
                              context_window=32768, output_tokens=4096, safety_tokens=1024)
         response = self.client.chat.completions.create(
@@ -214,16 +173,41 @@ class InvestigationAgent:
             raise ValueError("初始计划生成失败,模型没有返回任何内容")
 
         draft = _InitialPlanDraft.model_validate_json(content)
+        continuations = {item["agent_id"]: item for item in resumable_agents}
+        for task in draft.tasks:
+            if task.resume_agent_id is not None and (task.resume_agent_id not in continuations or
+                    continuations[task.resume_agent_id]["agent_name"] != task.agent_name):
+                raise ValueError("候选选择了未提供或类型不一致的子 Agent 实例")
         if remaining_task_budget is not None and len(draft.tasks) > remaining_task_budget:
             raise ValueError("候选任务超过剩余预算")
-        if any(task.capability not in planning_input.available_capabilities for task in draft.tasks):
-            raise ValueError("候选计划使用了未提供的能力")
+        from risk_platform.agents.subagents import AgentDefinition
+        definitions = {d["name"]: AgentDefinition.model_validate(d) for d in agent_catalogue}
+        if any(task.resume_agent_id is None and task.agent_name not in definitions for task in draft.tasks):
+            raise ValueError("候选计划选择了未提供的子 Agent")
+        from risk_platform.agents.skills import SkillReadRequest
+        methods = {}
+        for name, definition in definitions.items():
+            if name not in {t.agent_name for t in draft.tasks if t.resume_agent_id is None}:
+                continue
+            materials = []
+            for skill in definition.skills:
+                material = self.skill_directory.read(skill_catalogue, SkillReadRequest(name=skill), max_tokens=12000)
+                if "error" in material or material.get("has_more") or material.get("next_paragraph") is not None:
+                    raise ValueError("子 Agent 必需 Skill 未完整加载")
+                materials.append(material)
+            methods[name] = tuple(materials)
         return InvestigationPlan(
             goal=draft.goal,
             tasks=[
                 InvestigationTask(
+                    **({"agent_id": task.resume_agent_id, "resume_from": continuations[task.resume_agent_id]["result_id"]}
+                       if task.resume_agent_id else {}),
                     objective=task.objective,
-                    capability=task.capability,
+                    agent_name=task.agent_name,
+                    agent_definition=(continuations[task.resume_agent_id]["agent_definition"] if task.resume_agent_id
+                                      else definitions[task.agent_name]),
+                    agent_materials=(tuple(continuations[task.resume_agent_id]["agent_materials"]) if task.resume_agent_id
+                                     else methods[task.agent_name]),
                     expected_result=task.expected_result,
                     skill_refs=task.skill_refs,
                 )

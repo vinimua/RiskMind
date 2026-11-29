@@ -45,7 +45,7 @@ def execution(index=0, status="SUCCEEDED", empty=False):
         error = ExecutionError(category="DEPENDENCY" if status=="FAILED" else "AUTHORIZATION",
                                code="DEPENDENCY_FAILURE" if status=="FAILED" else "TOOL_NOT_AUTHORIZED",
                                message="执行未能完成", retryable=False)
-    return TaskExecutionResult(execution_id=f"E{index}", task_id=f"T{index}", capability="KNOWLEDGE_RETRIEVAL",
+    return TaskExecutionResult(tool_name="knowledge_search", result_version="1", execution_id=f"E{index}", task_id=f"T{index}", capability="KNOWLEDGE_RETRIEVAL",
                                status=status, started_at=now, completed_at=now, payload=payload, error=error)
 
 
@@ -102,20 +102,6 @@ def test_mixed_results_keep_failure_facts_and_traceable_historical_finding():
     assert observed.observation_id.startswith("obs-") and observed.created_at.tzinfo
 
 
-def test_old_observation_is_read_only_without_invented_action():
-    from risk_platform.workflow.observation import read_observation, LegacyRoundObservation
-    value = {
-        "observation_id": "old-O", "created_at": datetime.now(timezone.utc).isoformat(),
-        "status": "INCONCLUSIVE", "execution_refs": ["E"],
-        "execution_summaries": [{"execution_id": "E", "task_id": "T", "status": "FAILED",
-                                  "outcome": "EXECUTION_FAILED"}],
-        "findings": [], "knowledge_gaps": [], "next_step_suggestions": [],
-        "narrative": "Old historical record", "error": {"code": "FAILED", "message": "Failed"},
-    }
-    observed = read_observation(value)
-    assert isinstance(observed, LegacyRoundObservation)
-    assert not hasattr(observed, "action")
-    assert observed.model_dump(mode="json")["narrative"] == value["narrative"]
 
 
 def test_tool_projection_preserves_states_and_sources_without_mutating_results():

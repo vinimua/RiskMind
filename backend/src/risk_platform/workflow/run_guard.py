@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from uuid import uuid4
+from collections.abc import Awaitable, Callable
 from sqlalchemy import select, text
 from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.contracts import AcceptedPlan, canonical_json, input_digest
@@ -32,8 +33,11 @@ class RunGuard:
     generation: int
     # 本次持锁者身份；规划阶段可用它区分同一占用与已退出的旧占用。
     owner_id: str = field(default_factory=lambda: uuid4().hex)
+    control: Callable[[bool], Awaitable[None]] | None = None
 
     async def check_lock(self):
+        if self.control is not None:
+            await self.control(False)
         if self.connection.closed or self.connection.invalidated:
             raise RecoveryFencedError("运行锁连接已失效")
         try:
@@ -43,6 +47,11 @@ class RunGuard:
             raise RecoveryFencedError("无法确认本次运行的独占权") from None
         if row[0] != self.backend_pid or not row[1]:
             raise RecoveryFencedError("本次运行已失去数据库会话锁")
+
+    async def before_step(self):
+        """取消只阻止后续工作；返回结果后的提交仅检查领取权，不丢弃已完成动作。"""
+        if self.control is not None:
+            await self.control(True)
 
     async def check(self, session):
         await self.check_lock()
@@ -78,7 +87,7 @@ class RunExecutionContext:
 #     ↓
 # 节点通过 require_invocation(runtime.context, claimed=True) 取出并检查
 @asynccontextmanager
-async def _claim(engine, sessions, identity, context, policy, *, allow_planning=False):
+async def _claim(engine, sessions, identity, context, policy, *, allow_planning=False, control=None):
     # 专用自动提交连接持会话锁；外部调用期间不持长数据库事务/行锁。
     connection = await engine.connect()
     try:
@@ -105,7 +114,7 @@ async def _claim(engine, sessions, identity, context, policy, *, allow_planning=
                 if preparation is not None and await session.get(PlanningAcceptanceRow, identity.run_id) is None:
                     raise ledger.LedgerIntegrityError("规划记录缺少正式接受来源，不能跳过候选校验")
                 generation = await _bind_execution_run(session, identity, plan_row, trusted, policy)
-        yield RunExecutionContext(identity, policy, RunGuard(connection, pid, identity.run_id, generation))
+        yield RunExecutionContext(identity, policy, RunGuard(connection, pid, identity.run_id, generation, control=control))
     finally:
         # 不把持会话锁的连接放回池；连接关闭即释放全部重入锁，进程死亡也由 PG 释放。
         try:
@@ -119,7 +128,7 @@ async def _bind_execution_run(session, identity, plan_row, trusted, policy):
     plan = ledger._read(plan_row, AcceptedPlan)
     from risk_platform.execution.tools import TOOL_DEFINITIONS
     supported = {definition.capability for definition in TOOL_DEFINITIONS.values()}
-    if any(task.capability not in supported for task in plan.plan.tasks):
+    if any(not task.agent_definition.tools or any(name not in TOOL_DEFINITIONS for name in task.agent_definition.tools) for task in plan.plan.tasks):
         raise ledger.LedgerIntegrityError("计划包含未注册能力")
     row = await session.get(InvestigationRunRow, identity.run_id)
     if row is None:

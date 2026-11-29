@@ -110,12 +110,10 @@ async def execute_knowledge_search(
             category=category, code=code, message=message, retryable=retryable,
         )
         return TaskExecutionResult(execution_id=execution_id, task_id=task.task_id,
-                                   capability=task.capability, status=status, started_at=started,
+                                   tool_name="knowledge_search", result_version="1",
+                                   capability=CapabilityType.KNOWLEDGE_RETRIEVAL, status=status, started_at=started,
                                    completed_at=datetime.now(timezone.utc), payload=payload, error=error)
 
-    if task.capability != CapabilityType.KNOWLEDGE_RETRIEVAL:
-        return finish(ExecutionStatus.REJECTED, category=ErrorCategory.VALIDATION,
-                      code="UNSUPPORTED_CAPABILITY", message="本入口只允许知识检索任务")
     try:
         request = _scoped_request(candidate_request, context)
     except (ValueError, TypeError):

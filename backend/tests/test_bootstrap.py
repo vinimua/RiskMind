@@ -198,6 +198,39 @@ def test_resource_ownership_and_cleanup_on_partial_startup(monkeypatch, csv_enab
     assert events==["saver-open","embedding-close","runner-close","saver-close","engine-close","tool-model-close","llm-close"]
 
 
+def test_report_resources_do_not_open_retrieval_or_runner(monkeypatch):
+    from risk_platform.knowledge import milvus
+    events = []
+    class Engine:
+        @asynccontextmanager
+        async def connect(self):
+            async def scalar(*args, **kwargs):
+                return "table"
+            yield NS(scalar=scalar)
+        async def dispose(self):
+            events.append("database-close")
+    async def close_model():
+        events.append("model-close")
+    monkeypatch.setattr(bootstrap,"get_database_url",lambda:"postgresql+psycopg://unused")
+    monkeypatch.setattr(bootstrap,"create_async_engine",lambda *_a,**_k:Engine())
+    monkeypatch.setattr(bootstrap,"async_sessionmaker",lambda *_a,**_k:object())
+    monkeypatch.setattr(bootstrap,"create_llm_agents",lambda:(NS(),NS(
+        client=NS(close=lambda:events.append("client-close")),
+        tool_model=NS(root_async_client=NS(close=close_model)))))
+    def forbidden(*args, **kwargs):
+        pytest.fail("回报不应初始化检索或 Runner")
+    monkeypatch.setattr(milvus,"get_client",forbidden)
+    monkeypatch.setattr(bootstrap,"InvestigationRunner",forbidden)
+    monkeypatch.setattr(bootstrap,"postgres_checkpointer",forbidden)
+    monkeypatch.delenv("SILICONFLOW_API_KEY",raising=False)
+    monkeypatch.delenv("MILVUS_URI",raising=False)
+    async def scenario():
+        async with bootstrap.local_services(settings(),phase="REPORT") as app:
+            assert app.runner is None and app.chat_agent is not None
+    asyncio.run(scenario())
+    assert events == ["database-close","model-close","client-close"]
+
+
 def test_local_launcher_owns_loop_and_binds_loopback(monkeypatch):
     import runpy
     import uvicorn

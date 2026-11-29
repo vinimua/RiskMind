@@ -36,22 +36,17 @@ def build_investigation_graph(
     # 图层解析可信调用身份；规划与接受由同一个业务入口完成。
     async def plan_node(state: InvestigationState, runtime: Runtime[InvestigationInvocation]):
         call = await planning.current_round_call(state, require_invocation(runtime.context, claimed=True), sessions=session_factory)
+        await call.execution.guard.before_step()
         return await planning.prepare_plan(call.execution, sessions=session_factory, agent=investigation_agent, runtime=call.runtime)
 
     async def read_node(state: InvestigationState, runtime: Runtime[InvestigationInvocation]):
         call = await planning.current_round_call(state, require_invocation(runtime.context, claimed=True), sessions=session_factory)
+        await call.execution.guard.before_step()
         return await planning.read_skill_material(call.execution, sessions=session_factory, agent=investigation_agent, runtime=call.runtime)
 
     async def execute_node(state: InvestigationState, runtime: Runtime[InvestigationInvocation]):
         call = await planning.current_round_call(state, require_invocation(runtime.context, claimed=True), sessions=session_factory)
-        async with session_factory() as session:
-            await planning.authorize_run(session, call.runtime)
-            dialogue = await planning.read_planning_dialogue(session, call.execution.identity.run_id)
-        update = await task_execution(state, investigation_agent=investigation_agent, runtime_context=call.runtime,
-                                    skill_materials=planning.planning_methods(dialogue),
-                                    query_phase=partial(phase_execution.query_phase, sessions=session_factory, call=call,
-                                                        model_name=investigation_agent.model),
-                                    tool_phase=partial(phase_execution.tool_phase, sessions=session_factory, call=call))
+        update = await task_execution(state, investigation_agent=investigation_agent, call=call, sessions=session_factory)
         return to_checkpoint_data(update)
 
     async def observe_node(state: InvestigationState, runtime: Runtime[InvestigationInvocation]):

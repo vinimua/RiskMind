@@ -23,11 +23,11 @@ from risk_platform.workflow.persistence.planning_models import PlanningAttemptRo
 from risk_platform.workflow.persistence.recovery_contracts import RecoveryPolicy
 from risk_platform.workflow.persistence.recovery_models import InvestigationRunRow
 from risk_platform.workflow.runtime import InvestigationAccessError
-from test_recovery_postgres import Agent, ProcessLost, resources, context, retrieval
-from test_recovery_postgres import seed as seed_accepted
+from workflow_runner_support import Agent, ProcessLost, resources, context, retrieval
+from workflow_runner_support import seed as seed_accepted
 from risk_platform.workflow.persistence.contracts import AcceptedPlan
 from test_runtime import planning
-from test_ledger_postgres import database, pytestmark
+from postgres_support import database, pytestmark
 
 
 class Planner(Agent):

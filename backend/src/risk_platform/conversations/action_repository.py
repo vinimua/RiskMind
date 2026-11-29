@@ -101,8 +101,8 @@ async def save_decision(session, turn, request, value, *, rejection=None):
     await session.flush()  # 先登记可靠决策，最终回答随后在同一事务提交。
     if rejection or not call:
         response = ChatResponse(conversation_id=turn.conversation_id, turn_id=turn.turn_id,
-            status="SUCCEEDED", answer=rejection or value.answer)
-        if not call and value.memory_candidate:
+            status="SUCCEEDED", answer=rejection or value.answer, investigation_id=request.investigation_id)
+        if not call and value.memory_candidate and request.investigation_id is None:
             session.add(MemoryMaintenanceRow(turn_id=turn.turn_id, owner_id=turn.actor_id,
                 candidate=value.memory_candidate, status="PENDING"))
         await chat.complete_turn(session, response)

@@ -7,31 +7,25 @@ from risk_platform.execution.contracts import TaskExecutionResult
 from risk_platform.workflow.observation import RoundObservation
 
 
-class RegisteredCall(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    tool_name: str
-    arguments: dict
+from risk_platform.execution.agent_contracts import AgentResult
 
 
-class ToolArtifact(BaseModel):
+class AgentArtifact(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    schema_version: Literal[3] = 3
-    query_request: RegisteredCall | None = None
+    schema_version: Literal[5] = 5
     execution: TaskExecutionResult | None = None
     observation: RoundObservation | None = None
+    context: dict | None = None
+    message: dict | None = None
+    task_result: AgentResult | None = None
 
     @model_validator(mode="after")
     def exactly_one(self):
-        if sum(v is not None for v in (self.query_request, self.execution, self.observation)) != 1:
-            raise ValueError("阶段产物必须且只能包含一种结果")
+        if sum(v is not None for v in (self.execution, self.observation, self.context, self.message, self.task_result)) != 1:
+            raise ValueError("步骤必须且只能提交一种产物")
         return self
 
-from .contracts import CommittedArtifact, Digest, Identity, LedgerContract
-
-
-class PhaseArtifact(CommittedArtifact):
-    # v2 允许 QUERY_FORMULATION 保存其已知失败执行事实，避免恢复时重新生成失败身份。
-    schema_version: Literal[2] = 2
+from .contracts import Digest, Identity, LedgerContract
 
 
 class RunIdentity(LedgerContract):

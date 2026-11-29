@@ -1,18 +1,18 @@
 """检查点 JSON 序列化及账本一致性校验；checkpoint 不能代替权威执行账本。"""
 
 import json
+from sqlalchemy import select
 from contextlib import asynccontextmanager
 from sqlalchemy import make_url
 from pydantic import BaseModel
 from risk_platform.execution.contracts import TaskExecutionResult
 from risk_platform.workflow import access
 from risk_platform.workflow.contracts import InitialPlanningInput, InvestigationPlan, TaskStatus
-from risk_platform.workflow.observation import RoundObservation, read_observation
+from risk_platform.workflow.observation import RoundObservation
 from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.contracts import AcceptedPlan, OperationType, operation_identity_key, input_digest
-from risk_platform.workflow.persistence.models import AcceptedPlanRow, OperationRow
+from risk_platform.workflow.persistence.models import AcceptedPlanRow, OperationRow, ResultRow
 from risk_platform.workflow.persistence import planning_repository as planning
-from risk_platform.workflow.persistence.business_inputs import business_projection
 from risk_platform.workflow.persistence.planning_models import PlanningRunRow
 from risk_platform.workflow.access import authorize_run
 from risk_platform.workflow.phase_execution import _selection
@@ -77,9 +77,8 @@ async def validate_checkpoint(values, invocation, *, sessions, runtime):
     if not values:
         return
     identity, context = invocation.identity, runtime
-    # v2 是原单轮记录；v3 结束时必须有正式推进决定。旧 v1 不自动转换。
-    if type(values.get("checkpoint_schema_version")) is not int or values["checkpoint_schema_version"] not in (2, 3):
-        raise ledger.LedgerIntegrityError("检查点版本不兼容统一拓扑，需要显式迁移后恢复")
+    if type(values.get("checkpoint_schema_version")) is not int or values["checkpoint_schema_version"] != 3:
+        raise ledger.LedgerIntegrityError("只支持当前检查点协议")
     if type(values.get("round_complete", False)) is not bool:
         raise ledger.LedgerIntegrityError("checkpoint 轮次结束标记必须是布尔值")
     if values.get("investigation_status", "OPEN") != "OPEN":
@@ -112,47 +111,49 @@ async def validate_checkpoint(values, invocation, *, sessions, runtime):
         actual_plan = InvestigationPlan.model_validate(values["investigation_plan"])
         expected_plan = accepted.model_copy(deep=True)
         results = [TaskExecutionResult.model_validate(row) for row in values.get("task_execution_results", [])]
-        if len(results) not in (0, len(accepted.tasks)):
-            raise ledger.LedgerIntegrityError("首轮 checkpoint 任务结果不完整")
-        async def selected(kind, *, task_id=None, candidate=None):
-            key = operation_identity_key(identity.investigation_id, identity.round_id, identity.plan_id, task_id, kind)
+        from risk_platform.execution.agent_contracts import AgentResult
+        outcomes = [AgentResult.model_validate(row) for row in values.get("agent_results", [])]
+        if outcomes and [r.task_id for r in outcomes] != [t.task_id for t in accepted.tasks]:
+            raise ledger.LedgerIntegrityError("检查点任务结果不完整")
+        async def selected(kind, *, task_id=None):
+            key = operation_identity_key(identity.investigation_id, identity.round_id, identity.plan_id, task_id, kind, step_id="observation" if kind == OperationType.OBSERVATION else "result")
             row = await session.get(OperationRow, key)
             if row is None:
                 raise ledger.LedgerIntegrityError("checkpoint 缺少对应阶段输入")
-            value = business_projection(ledger.read_operation(row))
+            value = ledger.read_operation(row)
             if (value.investigation_id, value.round_id, value.plan_id, value.task_id, value.operation_type) != (
                     identity.investigation_id, identity.round_id, identity.plan_id, task_id, kind):
                 raise ledger.LedgerIntegrityError("阶段记录身份与 checkpoint 不一致")
-            if kind in (OperationType.KNOWLEDGE_EXECUTION, OperationType.TOOL_EXECUTION) and value.candidate_request != candidate:
-                raise ledger.LedgerIntegrityError("历史工具执行与已选查询不一致")
             if kind == OperationType.OBSERVATION and value.execution_refs != tuple(r.execution_id for r in results):
                 raise ledger.LedgerIntegrityError("历史解释与执行引用不一致")
             history = await access.read_operation_history(session, value, context=context)
             return await _selection(session, invocation, value, history, require=True)
-        for task, result in zip(expected_plan.tasks, results):
-            formed = await selected(OperationType.QUERY_FORMULATION, task_id=task.task_id)
-            authoritative = formed.execution
-            if authoritative is None:
-                from risk_platform.workflow.persistence.recovery_contracts import RegisteredCall
-                call = formed.query_request
-                kind = OperationType.TOOL_EXECUTION if result.tool_name is not None else OperationType.KNOWLEDGE_EXECUTION
-                authoritative = (await selected(kind, task_id=task.task_id,
-                    candidate=call.arguments if isinstance(call, RegisteredCall) else
-                        call.model_dump(mode="json") if kind == OperationType.TOOL_EXECUTION else call)).execution
-            if authoritative != result:
-                raise ledger.LedgerIntegrityError("checkpoint 执行事实与不可变账本不一致")
-            task.status = TaskStatus.COMPLETED if result.status == "SUCCEEDED" else TaskStatus.FAILED
+        authoritative_results = []
+        for task, outcome in zip(expected_plan.tasks, outcomes, strict=bool(outcomes)):
+            committed = await selected(OperationType.AGENT_RESULT, task_id=task.task_id)
+            if committed.task_result != outcome:
+                raise ledger.LedgerIntegrityError("检查点任务结果与账本不一致")
+            task.status = {"COMPLETED": TaskStatus.COMPLETED, "PARTIAL": TaskStatus.PARTIAL, "FAILED": TaskStatus.FAILED}[outcome.status]
+            operation = ledger.read_operation(await session.get(OperationRow,
+                operation_identity_key(identity.investigation_id, identity.round_id, identity.plan_id,
+                    task.task_id, OperationType.AGENT_RESULT, step_id="result")))
+            for result in await ledger.task_execution_results(session, operation):
+                access._check_registered_result(result, context)
+                if result.execution_id not in {r.execution_id for r in authoritative_results}:
+                    authoritative_results.append(result)
+        if authoritative_results != results:
+            raise ledger.LedgerIntegrityError("检查点工具结果与任务关联不一致")
         if actual_plan != expected_plan:
             raise ledger.LedgerIntegrityError("checkpoint 计划身份、内容或任务状态不一致")
         if values.get("observation") is not None:
-            if len(results) != len(accepted.tasks):
+            if len(outcomes) != len(accepted.tasks):
                 raise ledger.LedgerIntegrityError("解释缺少完整执行事实")
             artifact = await selected(OperationType.OBSERVATION)
-            if artifact.observation != read_observation(values["observation"]):
+            if artifact.observation != RoundObservation.model_validate(values["observation"]):
                 raise ledger.LedgerIntegrityError("checkpoint 解释与账本不一致")
         if values.get("round_complete") and values.get("observation") is None:
             raise ledger.LedgerIntegrityError("checkpoint 未解释却宣称本轮完成")
-        if values.get("round_complete") and values["checkpoint_schema_version"] == 3:
+        if values.get("round_complete"):
             from risk_platform.workflow.persistence.contracts import RoundProgression
             from risk_platform.workflow.persistence.models import RoundProgressionRow
             row = await session.get(RoundProgressionRow, identity.round_id)

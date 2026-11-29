@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select, event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from test_ledger_postgres import database, pytestmark
+from postgres_support import database, pytestmark
 from test_entrypoints_postgres import service
 from risk_platform.conversations import action_repository as actions, repository, context
 from risk_platform.conversations import agent as inputs

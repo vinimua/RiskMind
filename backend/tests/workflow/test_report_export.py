@@ -4,7 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from test_first_round_execution import state
+from workflow_test_helpers import state
 from test_runtime import make_runtime
 
 
@@ -15,7 +15,7 @@ def test_export_writes_only_frozen_material_and_verifies_existing_file(tmp_path)
     runtime = replace(make_runtime(source["planning_input"]), tools=(
         report.ReportExportTool(actor_id="actor", model_id="M", directory=tmp_path),))
     material = report.ReportMaterial(markdown="# Frozen\nNo raw rows.\n", observation_ids=["O1"])
-    task = source["investigation_plan"].tasks[0].model_copy(update={"capability": "COMPUTATION"})
+    task = source["investigation_plan"].tasks[0]
     async def scenario():
         cfg = {"configurable": {"runtime": runtime, "task": task,
             "action_id": "action-test", "approved_material": material}}

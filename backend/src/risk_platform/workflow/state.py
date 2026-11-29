@@ -17,9 +17,10 @@ class InvestigationState(TypedDict):
 
     planning_input: InitialPlanningInput | dict
     investigation_plan: NotRequired[InvestigationPlan | dict]
-    # 仅保存本轮执行事实，初始规划时重置；可信身份/鉴权器不放入模型可写 State。
+    # 保存本轮采用的工具事实，含正式续接引用的历史结果；初始规划时重置。
     task_execution_results: NotRequired[list[TaskExecutionResult] | list[dict]]
     # 7C 解释结果；None 表示本轮尚未解释，避免复用上一轮的 Observation。
+    agent_results: NotRequired[list[dict]]
     observation: NotRequired[RoundObservation | dict | None]
     # 表示本轮图调用结束，不保证每个任务成功，更不代表案件已完成。
     round_complete: NotRequired[bool]

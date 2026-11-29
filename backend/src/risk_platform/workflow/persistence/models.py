@@ -21,6 +21,7 @@ class ControlledActionRow(PayloadRow, Base):
     run_id: Mapped[str] = mapped_column(String(128), nullable=False)
     plan_id: Mapped[str] = mapped_column(String(128), nullable=False)
     task_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    step_id: Mapped[str | None] = mapped_column(String(128))
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     approved: Mapped[bool | None] = mapped_column()
     decided_by: Mapped[str | None] = mapped_column(String(128))
@@ -31,7 +32,7 @@ class ControlledActionRow(PayloadRow, Base):
         ForeignKeyConstraint(["run_id"], ["investigation_runs.run_id"]),
         ForeignKeyConstraint(["plan_id"], ["investigation_plans.plan_id"]),
         ForeignKeyConstraint(["result_id"], ["investigation_results.result_id"]),
-        UniqueConstraint("run_id", "task_id", name="uq_controlled_action_task"),
+        UniqueConstraint("run_id", "task_id", "step_id", name="uq_controlled_action_step"),
         CheckConstraint("schema_version = 1 AND status IN ('PENDING_CONFIRMATION','APPROVED','REJECTED','EXPIRED','INVALIDATED','EXECUTING','UNCERTAIN','SUCCEEDED','FAILED')", name="ck_controlled_action_state"),
     )
 
@@ -96,7 +97,7 @@ class AcceptedPlanRow(PayloadRow, Base):
         ForeignKeyConstraint(["investigation_id", "round_id"], ["investigation_rounds.investigation_id", "investigation_rounds.round_id"]),
         UniqueConstraint("plan_id", "investigation_id", "round_id", name="uq_ledger_plan_identity"),
         UniqueConstraint("round_id", "plan_version", name="uq_ledger_plan_version"),
-        CheckConstraint("schema_version IN (1,2) AND plan_version > 0", name="ck_ledger_plan"),
+        CheckConstraint("schema_version IN (1,2,3,4) AND plan_version > 0", name="ck_ledger_plan"),
     )
 
 
@@ -105,10 +106,16 @@ class PlanTaskRow(Base):
     plan_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     task_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
-    capability: Mapped[str] = mapped_column(String(64), nullable=False)
+    agent_name: Mapped[str | None] = mapped_column(String(128))
+    agent_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    resume_from: Mapped[str | None] = mapped_column(String(128))
     __table_args__ = (
         ForeignKeyConstraint(["plan_id"], ["investigation_plans.plan_id"]),
+        ForeignKeyConstraint(["resume_from"], ["investigation_results.result_id"]),
         UniqueConstraint("plan_id", "ordinal", name="uq_ledger_task_ordinal"),
+        UniqueConstraint("plan_id", "agent_id", name="uq_plan_agent"),
+        UniqueConstraint("resume_from", name="uq_task_resume"),
+        Index("ix_task_agent", "agent_id"),
         CheckConstraint("ordinal >= 0", name="ck_ledger_task_ordinal"),
     )
 
@@ -120,17 +127,18 @@ class OperationRow(PayloadRow, Base):
     round_id: Mapped[str] = mapped_column(String(128), nullable=False)
     plan_id: Mapped[str] = mapped_column(String(128), nullable=False)
     task_id: Mapped[str | None] = mapped_column(String(128))
+    step_id: Mapped[str | None] = mapped_column(String(128))
     operation_type: Mapped[str] = mapped_column(String(32), nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(128))  # 旧 v1 缺失时不伪造回填。
     __table_args__ = (
         ForeignKeyConstraint(["plan_id", "investigation_id", "round_id"],
                              ["investigation_plans.plan_id", "investigation_plans.investigation_id", "investigation_plans.round_id"]),
         ForeignKeyConstraint(["plan_id", "task_id"], ["investigation_plan_tasks.plan_id", "investigation_plan_tasks.task_id"]),
-        CheckConstraint("schema_version IN (1,2,3) AND (schema_version = 1 OR created_by IS NOT NULL)", name="ck_ledger_operation_schema"),
+        CheckConstraint("schema_version IN (1,2,3,4) AND (schema_version = 1 OR created_by IS NOT NULL)", name="ck_ledger_operation_schema"),
         CheckConstraint("(operation_type = 'OBSERVATION' AND task_id IS NULL) OR "
-                        "(operation_type IN ('QUERY_FORMULATION', 'KNOWLEDGE_EXECUTION', 'TOOL_EXECUTION') AND task_id IS NOT NULL)",
+                        "(operation_type IN ('QUERY_FORMULATION', 'KNOWLEDGE_EXECUTION', 'TOOL_EXECUTION', 'AGENT_CONTEXT', 'AGENT_MODEL', 'AGENT_RESULT') AND task_id IS NOT NULL)",
                         name="ck_ledger_operation_type"),
-        Index("uq_ledger_task_operation", "plan_id", "task_id", "operation_type", unique=True,
+        Index("uq_ledger_task_operation", "plan_id", "task_id", "operation_type", "step_id", unique=True,
               postgresql_where=text("task_id IS NOT NULL")),
         Index("uq_ledger_round_observation", "plan_id", unique=True,
               postgresql_where=text("operation_type = 'OBSERVATION'")),
@@ -182,5 +190,5 @@ class ResultRow(PayloadRow, Base):
                              name="fk_ledger_result_committed_attempt", use_alter=True, deferrable=True, initially="DEFERRED"),
         UniqueConstraint("result_id", "attempt_id", name="uq_ledger_result_attempt"),
         UniqueConstraint("result_id", "operation_key", name="uq_ledger_result_operation"),
-        CheckConstraint("schema_version IN (1,2,3) AND NOT (execution_id IS NOT NULL AND observation_id IS NOT NULL)", name="ck_ledger_result"),
+        CheckConstraint("schema_version IN (1,2,3,4,5) AND NOT (execution_id IS NOT NULL AND observation_id IS NOT NULL)", name="ck_ledger_result"),
     )

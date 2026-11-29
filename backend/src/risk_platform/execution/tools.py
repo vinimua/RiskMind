@@ -4,16 +4,12 @@
 """
 
 from dataclasses import dataclass
-import hashlib
-import json
 from types import MappingProxyType
-from collections.abc import Callable
+from collections.abc import Callable, Awaitable
 
 from pydantic import BaseModel
 from langchain_core.tools import StructuredTool
 from langchain_core.runnables import RunnableConfig
-from langchain_core.messages import AIMessage
-from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from risk_platform.execution import knowledge, csv_statistics, report_export, metrics
 from risk_platform.execution.contracts import CsvStatisticsRequest, CsvStatisticsPayload, CsvStatisticsReference
@@ -34,11 +30,9 @@ async def knowledge_search(config: RunnableConfig, **arguments):
     from risk_platform.workflow.knowledge_tool import knowledge_tool
     binding = knowledge_tool(runtime_context)
     trusted = binding.execution_context(runtime_context.timeout_seconds)
-    result = await knowledge.execute_knowledge_search(task, request, context=trusted,
+    return await knowledge.execute_knowledge_search(task, request, context=trusted,
         authorize=binding.authorizer(runtime_context), session_factory=binding.session_factory,
         embedding_client=binding.embedding_client, milvus_client=binding.milvus_client)
-    return TaskExecutionResult.model_validate(result.model_dump() | {
-        "tool_name": "knowledge_search", "result_version": "1"})
 
 
 def _knowledge_execution_limits(runtime):
@@ -92,6 +86,8 @@ class ToolDefinition:
     validate_result: Callable[[BaseModel, dict, BaseModel], None]
     result_version: str = "1"
     approval: ApprovalPolicy | None = None
+    # 仅供有远端数据权限的工具，在复用历史结果前重新核验；本地结果校验仍独立保留。
+    authorize_reuse: Callable[[InvestigationRuntimeContext], Awaitable[None]] | None = None
 
     def __post_init__(self):
         if not all(callable(function) for function in (
@@ -118,23 +114,6 @@ class ToolDefinition:
 
 # 模型选择后怎么校验
 # 链路是：
-# Agent.formulate_tool_call()
-#     ↓
-# parse_tool_choice()
-#     ↓
-# validate_tool_call()
-# parse_tool_choice() 检查：
-# - 返回的是完整的原生 tool_calls；
-# - 必须且只能有一次 function call；
-# - 工具已注册、能力匹配，并在本次提供列表中；
-# - 参数已由 LangChain 解析为字典，符合该工具的请求模型。
-# validate_tool_call() 再结合当前 runtime 检查：
-# 当前运行权限与绑定
-# → 工具仍然可用
-# → 参数结构
-# → 参数限制，例如 top_k 上限
-# 没有把普通模型正文当成工具调用，也没有 query = task.objective 的兜底。
-
 KNOWLEDGE_SEARCH = ToolDefinition(
     capability=CapabilityType.KNOWLEDGE_RETRIEVAL,
     tool=StructuredTool.from_function(
@@ -190,8 +169,20 @@ MODEL_METRICS = ToolDefinition(
     result_model=metrics.MetricPage, to_observation_items=metrics.observation_items,
     reference_model=metrics.MetricReference, validate_reference=metrics.validate_reference,
     authorize_result=metrics.authorize_result, validate_result=metrics.validate_result,
+    authorize_reuse=metrics.authorize_reuse,
 )
-TOOL_DEFINITIONS = MappingProxyType({tool.tool.name: tool for tool in (KNOWLEDGE_SEARCH, CSV_SAMPLE_STATISTICS, REPORT_EXPORT, MODEL_METRICS)})
+METRIC_DEFINITIONS = ToolDefinition(
+    tool=StructuredTool.from_function(coroutine=metrics.list_metric_definitions,
+        name="list_metric_definitions", description="读取指标口径、版本、分组和窗口；返回元数据，不能作为指标异常证据。",
+        args_schema=metrics.DefinitionRequest, infer_schema=False),
+    capability=CapabilityType.FACT_RETRIEVAL,
+    execution_limits=metrics.execution_limits, validate_request=metrics.validate_request,
+    result_model=metrics.DefinitionPage, to_observation_items=metrics.definition_items,
+    reference_model=metrics.MetricReference, validate_reference=metrics.no_definition_reference,
+    authorize_result=metrics.authorize_definitions, validate_result=metrics.validate_definitions,
+    authorize_reuse=metrics.authorize_reuse,
+)
+TOOL_DEFINITIONS = MappingProxyType({tool.tool.name: tool for tool in (KNOWLEDGE_SEARCH, CSV_SAMPLE_STATISTICS, REPORT_EXPORT, MODEL_METRICS, METRIC_DEFINITIONS)})
 
 
 def tool_definition(name: str) -> ToolDefinition:
@@ -237,38 +228,3 @@ def validate_tool_call(call: ToolCall, capability: CapabilityType, runtime: Inve
     definition.validate_request(runtime, request)
     return ToolCall(call.tool_name, request)
 # 它返回校验后的工具名和参数，不执行工具，也不保存数据库。
-
-
-def parse_tool_choice(message: AIMessage, capability: CapabilityType, *, allowed_names) -> ToolCall:
-    """读取 LangChain 的标准调用，交给所选工具校验业务参数。"""
-    if message.response_metadata.get("finish_reason") != "tool_calls" or message.invalid_tool_calls:
-        raise ValueError("工具选择未完整返回原生调用")
-    if len(message.tool_calls) != 1:
-        raise ValueError("每个任务必须且只能提出一次工具调用")
-    call = message.tool_calls[0]
-    definition = tool_definition(call["name"])
-    if definition.capability != capability or call["name"] not in allowed_names:
-        raise ValueError("工具与正式任务能力或本次绑定不匹配")
-    return ToolCall(call["name"], definition.tool.args_schema.model_validate(call["args"]))
-
-
-def required_tool_options() -> dict:
-    """DeepSeek thinking mode rejects required tool selection; keep it mandatory.
-
-    Shared by the actual request and its persisted protocol digest.
-    """
-    return {"tool_choice": "required", "parallel_tool_calls": False,
-            "extra_body": {"thinking": {"type": "disabled"}}}
-
-
-def query_contract_digest(prompt: str, *, capability=CapabilityType.KNOWLEDGE_RETRIEVAL, names=None) -> str:
-    """工具声明和调用协议也是模型输入的一部分，必须参与恢复规格摘要。"""
-    payload = {"protocol": "langchain-structured-tool/v7", "system_prompt": prompt,
-               "tools": [convert_to_openai_tool(d.tool) for d in TOOL_DEFINITIONS.values()
-                         if d.capability == capability and (names is None or d.tool.name in names)],
-               **required_tool_options()}
-    if names and "query_model_metrics" in names:
-        payload["definition_read_schema"] = metrics.DefinitionRequest.model_json_schema()
-        payload["definition_instructions"] = metrics.QUERY_INSTRUCTIONS
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                                     separators=(",", ":")).encode()).hexdigest()

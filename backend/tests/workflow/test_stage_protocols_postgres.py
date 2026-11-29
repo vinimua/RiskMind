@@ -13,8 +13,8 @@ from risk_platform.workflow.persistence.contracts import OperationType
 from risk_platform.workflow.persistence.models import OperationRow, ResultRow, AttemptRow
 from risk_platform.workflow.persistence.recovery_models import InvestigationRunRow
 from risk_platform.workflow.persistence.recovery_contracts import RecoveryPolicy
-from test_ledger_postgres import database, pytestmark
-from test_recovery_postgres import Agent, ProcessLost, resources, seed, context, retrieval
+from postgres_support import database, pytestmark
+from workflow_runner_support import Agent, ProcessLost, resources, seed, context, retrieval
 
 
 @pytest.mark.parametrize("cut", ["before_observation", "after_query_commit", "during_query"])
@@ -30,7 +30,7 @@ def test_model_change_is_phase_local_and_never_overwrites_started_history(databa
         if not interrupted and cut == "before_observation" and value.operation_type == OperationType.OBSERVATION:
             interrupted.append(True)
             raise ProcessLost("observation has not registered any operation")
-        if not interrupted and value.operation_type == OperationType.QUERY_FORMULATION:
+        if not interrupted and value.operation_type == OperationType.AGENT_MODEL:
             if cut == "during_query":
                 interrupted.append(True)
                 async def lost():
@@ -73,7 +73,7 @@ def test_model_change_is_phase_local_and_never_overwrites_started_history(databa
                     if row.result_id in old_results:
                         assert row.payload == old_results[row.result_id]
                 values = [ledger.read_operation(row) for row in operations]
-                assert next(v for v in values if v.operation_type == OperationType.QUERY_FORMULATION).model_name == "model-A"
+                assert next(v for v in values if v.operation_type == OperationType.AGENT_MODEL).model_name == "model-A"
                 if cut != "during_query":
                     assert next(v for v in values if v.operation_type == OperationType.OBSERVATION).model_name == "model-B"
                 else:

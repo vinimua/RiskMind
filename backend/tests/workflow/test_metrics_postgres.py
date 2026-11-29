@@ -4,13 +4,12 @@ import json
 import pytest
 from sqlalchemy import select
 from mcp import Client
-from test_ledger_postgres import database, pytestmark
-from test_recovery_postgres import resources
+from postgres_support import database, pytestmark
+from workflow_runner_support import resources
 from test_registered_tool_postgres import Agent as BaseAgent
 from test_metrics_mcp import Source, query
 from risk_platform.execution.metrics import build_metrics_server, MetricsClient, MetricsTool
 from risk_platform.execution.metrics import MetricsServiceError
-from risk_platform.execution.metric_reads import QueryReadRow
 from risk_platform.execution.tools import ToolCall
 from risk_platform.workflow.contracts import InitialPlanningInput, UserQuery, InvestigationTask, InvestigationPlan
 from risk_platform.workflow.invocation import InvestigationInvocation
@@ -19,7 +18,7 @@ from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.contracts import InvestigationRecord, RoundRecord, AcceptedPlan
 from risk_platform.workflow.observation import ObservationDraft
 from risk_platform.workflow.persistence.recovery_contracts import RecoveryPolicy
-from test_recovery_postgres import ProcessLost
+from workflow_runner_support import ProcessLost
 
 
 class Agent(BaseAgent):
@@ -69,8 +68,6 @@ def test_metrics_directory_commit_query_result_and_checkpoint_reuse(database, in
                 first = await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=await runtime(sessions)),
                     policy=RecoveryPolicy(retry_uncertain=True))
                 assert first["task_execution_results"][0].status == "SUCCEEDED"
-                async with sessions() as s:
-                    assert len(list(await s.scalars(select(QueryReadRow)))) == 1
             before = list(agent.events)
             count = len(source.calls)
             async with resources(database, agent) as (sessions, saver, runner):

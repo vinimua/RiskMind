@@ -7,14 +7,14 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from sqlalchemy import select
 from risk_platform.workflow import access
+from risk_platform.workflow.contracts import InvestigationPlan
 from risk_platform.workflow.invocation import InvestigationInvocation
 from risk_platform.workflow.persistence.contracts import RoundProgression, RoundRecord, OperationType, operation_identity_key
 from risk_platform.workflow.persistence.models import RoundProgressionRow, RoundRow, ResultRow, OperationRow
 from risk_platform.workflow.persistence.recovery_contracts import RunIdentity, read_run_identity
 from risk_platform.workflow.persistence.recovery_models import InvestigationRunRow, InvestigationRunSelectionRow
-from risk_platform.workflow.persistence.business_inputs import business_projection
 from risk_platform.workflow.run_guard import RunExecutionContext, RunGuard
-from risk_platform.workflow.observation import read_observation
+from risk_platform.workflow.observation import RoundObservation
 from risk_platform.agents.prompts import INITIAL_PLANNING_SYSTEM_PROMPT
 from risk_platform.memory.repository import context_for_stage
 from risk_platform.workflow.persistence import repository as ledger
@@ -173,7 +173,22 @@ async def prepare_plan(invocation, *, sessions, agent, runtime):
             check_planning_retries(facts, invocation.policy)
             # 情况一：第一次进入，建立目录
             if not events:
-                snapshot = dict(kind="catalogue", skills=agent.skill_directory.snapshot(),
+# resumable_agents(session, runtime=runtime)
+# 它从数据库找出当前案件中：
+# - 已正式提交 COMPLETED 或 PARTIAL 的任务；
+# - 对应结果已被正式运行选定；
+# - 尚未被后续任务续接的实例。
+# 模型看到的是简短目录，例如：
+# {
+#   "agent_id": "A1",
+#   "agent_name": "metric-investigator",
+#   "objective": "调查指标异常",
+#   "status": "PARTIAL"
+# }
+                from risk_platform.workflow.subagent_history import resumable_agents
+                snapshot = dict(kind="catalogue", agents=[d.model_dump(mode="json") for d in agent.definitions.values()
+                    if any(name in {b.name for b in runtime.tools} for name in d.tools)], skills=agent.skill_directory.snapshot(),
+                    resumable_agents=await resumable_agents(session, runtime=runtime),
                     deadline=datetime.now(timezone.utc).timestamp() + runtime.timeout_seconds,
                     max_reads=8, method_tokens=12000, model=agent.model)
                 await append_planning_event(session, invocation.identity.run_id, events, snapshot)
@@ -238,10 +253,11 @@ async def prepare_plan(invocation, *, sessions, agent, runtime):
             remaining = snapshot["deadline"] - datetime.now(timezone.utc).timestamp()
             if remaining <= 0:
                 raise TimeoutError("规划时间预算已耗尽")
-            options = material | ({"memory_context": memory} if memory.memories else {})
+            options = material | ({"memory_context": memory} if memory.memories else {}) | {
+                "resumable_agents": snapshot["resumable_agents"]}
             from risk_platform.core.token_budget import request_tokens, project_read_messages, ContextBudgetExceeded
             from risk_platform.agents.investigation import initial_planning_request
-            base, declarations = initial_planning_request(source, **options, skill_catalogue=snapshot["skills"])
+            base, declarations = initial_planning_request(source, **options, agent_catalogue=snapshot["agents"], skill_catalogue=snapshot["skills"])
             dialogue_limit = min(8000, 24000-request_tokens(base, declarations)-512)
             if dialogue_limit <= 0:
                 raise ContextBudgetExceeded("当前正式规划材料没有可用读取空间")
@@ -283,12 +299,16 @@ async def prepare_plan(invocation, *, sessions, agent, runtime):
                 raise TimeoutError("规划时间预算已耗尽")
             async with asyncio.timeout(min(remaining, trusted.timeout_seconds)):
                 value = await asyncio.to_thread(agent.initial_plan, source.model_copy(deep=True), **options,
-                    skill_catalogue=snapshot["skills"], skill_messages=messages)
+                    agent_catalogue=snapshot["agents"], skill_catalogue=snapshot["skills"], skill_messages=messages)
             if datetime.now(timezone.utc).timestamp() >= snapshot["deadline"]:
                 raise TimeoutError("规划时间预算已耗尽")
             from .contracts import InvestigationPlan
             if isinstance(value, InvestigationPlan):
-                select_task_methods(value.tasks, planning_methods(events))
+                # 用账本中的完整正文补齐每个任务的引用；固定预载与任务引用按文件去重。
+                loaded = planning_methods(events)
+                for task in value.tasks:
+                    materials = (*task.agent_materials, *select_task_methods((task,), loaded))
+                    task.agent_materials = tuple({(m["name"], m["resource"]): m for m in materials}.values())
                 if len(value.tasks) > material.get("remaining_task_budget", invocation.max_tasks):
                     raise ValueError("候选任务超过剩余预算")
                 candidate = PlanningCandidate(plan=value)
@@ -304,7 +324,7 @@ async def prepare_plan(invocation, *, sessions, agent, runtime):
                     raise ValueError("规划工具调用标识不能跨批次重复")
                 candidate = None
                 full, declarations = initial_planning_request(source, **options,
-                    skill_catalogue=snapshot["skills"], skill_messages=messages)
+                    agent_catalogue=snapshot["agents"], skill_catalogue=snapshot["skills"], skill_messages=messages)
                 event = dict(kind="model", messages=[value],
                     read_budget=max(0, 24000-request_tokens([*full, value], declarations)-512))
         except Exception as error:
@@ -443,6 +463,7 @@ def planning_specification(execution, runtime, agent, material=None):
         planning_input_digest=input_digest(runtime.investigation.planning_input),
         # 保存提示词指纹用于比较；这不是提示词正文，也不保证模型输出完全一致。
         prompt_digest=hashlib.sha256((INITIAL_PLANNING_SYSTEM_PROMPT + PLANNING_SKILL_PROMPT +
+            json.dumps([d.model_dump(mode="json") for d in agent.definitions.values()], ensure_ascii=False, sort_keys=True) +
             json.dumps([convert_to_openai_tool(t) for t in (read_skill, read_execution_result)], sort_keys=True) +
             (json.dumps(to_checkpoint_data(material), ensure_ascii=False, sort_keys=True)
              if material else "")).encode()).hexdigest(),
@@ -455,7 +476,7 @@ async def load_accepted_plan(invocation, *, sessions, runtime):
         await authorize_run(session, runtime)
         row = await session.get(AcceptedPlanRow, invocation.identity.plan_id)
         plan = ledger._read(row, AcceptedPlan).plan
-    return to_checkpoint_data(dict(investigation_plan=plan, task_execution_results=[], observation=None,
+    return to_checkpoint_data(dict(investigation_plan=plan, task_execution_results=[], agent_results=[], observation=None,
                       round_complete=False, investigation_status="OPEN"))
 
 # 模型这次会看到：
@@ -466,6 +487,17 @@ async def load_accepted_plan(invocation, *, sessions, runtime):
 # 剩余任务预算
 async def _accept_candidate(invocation, *, sessions, runtime, spec, task_budget):
     """正式接受已提交候选；不在接受事务中调用模型。"""
+    async with sessions() as session:
+        await authorize_run(session, runtime)
+        facts = await planning.history(session, invocation.identity.run_id)
+        fact = next((row for row in facts if row.status == "COMMITTED"), None)
+        if fact is None:
+            raise ledger.LedgerIntegrityError("正式接受必须关联可靠保存的候选计划")
+        proposed = planning.candidate(fact, spec, runtime.investigation.planning_input)
+    from risk_platform.workflow.subagent_history import load_authorized_history
+    for task in proposed.plan.tasks:
+        if task.resume_from:
+            await load_authorized_history(sessions, task, runtime=runtime)
     async with sessions.begin() as session:
         trusted = await authorize_run(session, runtime)
         await invocation.guard.check_lock()
@@ -475,7 +507,21 @@ async def _accept_candidate(invocation, *, sessions, runtime, spec, task_budget)
             raise ledger.LedgerIntegrityError("正式接受必须关联可靠保存的候选计划")
         accepted = planning.candidate(fact, spec, runtime.investigation.planning_input)
         events = await read_planning_dialogue(session, invocation.identity.run_id)
-        select_task_methods(accepted.plan.tasks, planning_methods(events))
+        catalogue = {d["name"]: d for d in events[0]["agents"]}
+        continuations = {d["agent_id"]: d for d in events[0]["resumable_agents"]}
+        for task in accepted.plan.tasks:
+            expected = continuations.get(task.agent_id) if task.resume_from else None
+            definition = expected["agent_definition"] if expected else catalogue.get(task.agent_name)
+            if task.agent_definition.model_dump(mode="json") != definition or (task.resume_from and
+                    (expected is None or task.resume_from != expected["result_id"])):
+                raise ledger.LedgerIntegrityError("候选执行者或续接来源不属于本轮固定目录")
+            if task.resume_from:
+                from risk_platform.workflow.subagent_history import authorize_history
+                await authorize_history(session, task, runtime=runtime)
+        loaded = planning_methods(events)
+        for task in accepted.plan.tasks:
+            if any(material not in task.agent_materials for material in select_task_methods((task,), loaded)):
+                raise ledger.LedgerIntegrityError("候选任务未保存其引用的正式方法正文")
         if len(accepted.plan.tasks) > task_budget:
             raise ledger.LedgerIntegrityError("下一轮计划超过累计任务预算")
         row = await ledger.accept_plan(session, accepted)
@@ -544,7 +590,7 @@ async def current_round_call(state, root, *, sessions):
 # 同时让新的 Guard 对应当前的 run_id 和代次：
     parent_guard = root.execution.guard
     guard = RunGuard(parent_guard.connection, parent_guard.backend_pid, identity.run_id, generation,
-                     owner_id=parent_guard.owner_id)
+                     owner_id=parent_guard.owner_id, control=parent_guard.control)
     execution = RunExecutionContext(identity, root.execution.policy, guard,
         root.execution.max_rounds, root.execution.max_tasks, root.execution.max_duration_seconds)
     return InvestigationInvocation(runtime=runtime, execution=execution)
@@ -570,7 +616,7 @@ async def round_material(session, invocation, runtime):
         await authorize_run(session, past_runtime)
         # Read operation history through the existing result authorization path.
         result_row = await session.get(ResultRow, link.observation_result_id)
-        operation = business_projection(ledger.read_operation(await session.get(OperationRow, result_row.operation_key)))
+        operation = ledger.read_operation(await session.get(OperationRow, result_row.operation_key))
         facts = await access.read_operation_history(session, operation, context=past_runtime)
         artifact = next((f.artifact for f in facts if f.artifact is not None and
             f.artifact.observation is not None and f.artifact.observation.observation_id == result_row.observation_id), None)
@@ -579,37 +625,13 @@ async def round_material(session, invocation, runtime):
         observations.append(artifact.observation)
         plan = ledger._read(await session.get(AcceptedPlanRow, identity.plan_id), AcceptedPlan).plan
         #读取该轮 AcceptedPlan 和执行结果；而一轮里可能有多个任务，所以还需要内层循环：
-        for task, summary in zip(plan.tasks, artifact.observation.execution_summaries, strict=True):
-            executed = await session.scalar(select(ResultRow).where(ResultRow.execution_id == summary.execution_id))
-            result_artifact = ledger.read_artifact(executed)
-            result = result_artifact.execution
-# ③ 整理任务摘要
-# 主要保留：            
-# 任务 ID、目标、预期信息
-# 执行 ID、状态、结果类型
-# 工具名
-# 错误信息（有则提供）
-# 实际请求和数据快照（有则提供）
-            item = dict(task_id=task.task_id, objective=task.objective, expected_result=task.expected_result,
-                        execution_id=result.execution_id, status=result.status.value, outcome=summary.outcome,
-                        tool_name=result.tool_name or "knowledge_search")
-#这些用于避免模型混淆：
-# 零命中：查询成功，但没找到材料
-# 失败：工具没完成工作
-# 拒绝：不允许执行
-            if result.error is not None:
-                item["error"] = result.error.model_dump(mode="json")
-            if result.payload is not None:
-                payload = result.payload.model_dump(mode="json") if hasattr(result.payload, "model_dump") else result.payload
-                # Keep actual request and versioned data identity, without copying all result bodies.
-                if "request" in payload:
-                    item["request"] = payload["request"]
-                if "retrieved" in payload:
-                    item["snapshot"] = payload["retrieved"]["snapshot"]
-            operation = business_projection(ledger.read_operation(await session.get(OperationRow, executed.operation_key)))
-            if operation.candidate_request is not None:
-                item["request"] = to_checkpoint_data(operation.candidate_request)
-            tasks.append(item)
+        for task, result_id in zip(plan.tasks, operation.task_refs, strict=True):
+            outcome = ledger.read_artifact(await session.get(ResultRow, result_id)).task_result
+            if outcome is None or outcome.task_id != task.task_id:
+                raise ledger.LedgerIntegrityError("历史任务结果与计划不一致")
+            tasks.append(dict(task_id=task.task_id, objective=task.objective, expected_result=task.expected_result,
+                agent_name=task.agent_name, status=outcome.status, findings=[f.model_dump(mode="json") for f in outcome.findings],
+                unresolved_questions=outcome.unresolved_questions, execution_refs=outcome.execution_refs))
     return dict(previous_observations=tuple(observations), previous_tasks=tuple(tasks),
                 remaining_task_budget=invocation.max_tasks - len(tasks)) if observations else {}
 # 算法上是：遍历历史轮次，再遍历每轮任务，组装模型输入摘要。 查询量也会随历史轮次和任务数增加，因为循环中有逐项数据库读取。
@@ -617,11 +639,12 @@ async def round_material(session, invocation, runtime):
 async def advance_round(state, call, root, *, sessions):
     """advance_round()：程序决定是否真正继续Atomically accept STOP or one successor; no model call in this transaction."""
     from risk_platform.workflow.persistence.recovery_models import InvestigationRunSelectionRow
+    await call.execution.guard.before_step()
     async with sessions.begin() as session:
         await authorize_run(session, call.runtime)
         await call.execution.guard.check(session)
         identity = call.execution.identity
-        key = operation_identity_key(identity.investigation_id, identity.round_id, identity.plan_id, None, OperationType.OBSERVATION)
+        key = operation_identity_key(identity.investigation_id, identity.round_id, identity.plan_id, None, OperationType.OBSERVATION, step_id="observation")
 # InvestigationRunSelectionRow：记录“本轮选了哪个结果”
 # ResultRow：保存“结果具体是什么”
 # 选择表：
@@ -633,7 +656,7 @@ async def advance_round(state, call, root, *, sessions):
             raise ledger.LedgerIntegrityError("Cannot advance an uncommitted observation")
         result_row = await session.get(ResultRow, selection.result_id)
         observation = ledger.read_artifact(result_row).observation
-        if observation != read_observation(to_checkpoint_data(state["observation"])):
+        if observation != RoundObservation.model_validate(to_checkpoint_data(state["observation"])):
             raise ledger.LedgerIntegrityError("Progression must consume the selected observation")
 
         # 检查当前轮次是否已经存在，如果存在，则检查是否属于当前调查链，以及是否与当前轮次的解释结果一致。
@@ -646,7 +669,8 @@ async def advance_round(state, call, root, *, sessions):
                 raise ledger.LedgerIntegrityError("Round already belongs to another progression")
         else:
             material = await round_material(session, call.execution, call.runtime)
-            spent = len(material.get("previous_tasks", ())) + len(state["task_execution_results"])
+            current_plan = InvestigationPlan.model_validate(to_checkpoint_data(state["investigation_plan"]))
+            spent = len(material.get("previous_tasks", ())) + len(current_plan.tasks)
             number = call.runtime.round.round_number - root.runtime.round.round_number + 1
             reason = None
             if observation.status != "SUCCEEDED":

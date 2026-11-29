@@ -12,10 +12,6 @@ from risk_platform.core.token_budget import request_tokens
 from risk_platform.execution.contracts import TaskExecutionResult, ExecutionError
 from risk_platform.workflow.contracts import CapabilityType
 
-QUERY_INSTRUCTIONS = """指标查询前必须读取当前任务的指标目录。每次只能请求一个工具。
-目录返回不是查询事实；依据其中口径版本、支持窗口与分组填写最终查询。
-允许受限补读目录，不能编造口径或用每日指标平均替代精确窗口。"""
-
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -208,6 +204,59 @@ class MetricsTool:
             raise PermissionError("指标绑定不属于当前用户或模型")
 
 
+@dataclass(frozen=True)
+class MetricDefinitionsTool(MetricsTool):
+    name: ClassVar[str] = "list_metric_definitions"
+
+
+async def list_metric_definitions(config: RunnableConfig, **arguments):
+    """读取口径元数据；元数据不作为案件指标事实引用。"""
+    runtime, task = config["configurable"]["runtime"], config["configurable"]["task"]
+    request = DefinitionRequest.model_validate(arguments)
+    validate_request(runtime, request)
+    started = datetime.now(timezone.utc)
+    try:
+        page = await binding(runtime).client.call("list_metric_definitions", request)
+        validate_definitions(request, execution_limits(runtime), page)
+        payload, error, status = page.model_dump(mode="json"), None, "SUCCEEDED"
+    except (MetricsServiceError, ValueError) as failure:
+        # 服务已明确返回拒绝、错误或非法内容；不将已知失败伪装成未知中断。
+        code = failure.code if isinstance(failure, MetricsServiceError) else "METRICS_RESULT_INVALID"
+        status, payload = ("REJECTED" if code == "METRICS_ACCESS_DENIED" else "FAILED"), None
+        error = ExecutionError(category="AUTHORIZATION" if status == "REJECTED" else "DEPENDENCY", code=code,
+            message="指标口径读取失败，未取得可信材料", retryable=False)
+    return TaskExecutionResult(execution_id="exec-" + uuid4().hex, task_id=task.task_id,
+        capability=CapabilityType.FACT_RETRIEVAL, status=status, started_at=started,
+        completed_at=datetime.now(timezone.utc), tool_name="list_metric_definitions", result_version="1",
+        payload=payload, error=error)
+
+
+
+def validate_definitions(request, limits, payload):
+    if payload.model_id != request.model_id or payload.model_id != limits["model_id"]:
+        raise ValueError("指标口径目录超出请求范围")
+    if any(d.model_id != request.model_id or request.metric is not None and d.metric != request.metric for d in payload.items):
+        raise ValueError("指标口径条目不属于请求范围")
+
+
+def authorize_definitions(runtime, result):
+    return result.payload is None or DefinitionPage.model_validate(result.payload).model_id == binding(runtime).model_id
+
+
+def no_definition_reference(reference, payload):
+    raise ValueError("指标口径目录不能作为案件事实引用")
+
+
+def definition_items(payload):
+    return [dict(reference_id=f"definition-{i}", kind="METHOD_NOT_CASE_EVIDENCE",
+        content=item.model_dump(mode="json")) for i, item in enumerate(payload.items)]
+
+
+async def authorize_reuse(runtime):
+    trusted = binding(runtime)
+    await trusted.client.call("list_metric_definitions", DefinitionRequest(model_id=trusted.model_id))
+
+
 def binding(runtime):
     return next(tool for tool in runtime.tools if isinstance(tool, MetricsTool))
 
@@ -251,6 +300,19 @@ async def query_model_metrics(config: RunnableConfig, **arguments):
     runtime, task = config["configurable"]["runtime"], config["configurable"]["task"]
     request = MetricQuery.model_validate(arguments)
     validate_request(runtime, request)
+    # 执行入口只提供当前任务和已授权续接链的正式结果；仍逐项验证口径和窗口。
+    results = config["configurable"]["execution_results"]
+    known = [d for r in results if r.tool_name == "list_metric_definitions"
+        and r.status == "SUCCEEDED" for d in DefinitionPage.model_validate(r.payload).items]
+    if not any(d.model_id == request.model_id and d.metric == request.metric and d.version == request.definition_version
+        and request.group_by in d.groups and (request.start_date, request.end_date) in d.windows for d in known):
+        # 已知未满足前置条件，尚未调用 MCP；按正式拒绝结果入账，不遗留不确定尝试。
+        now = datetime.now(timezone.utc)
+        return TaskExecutionResult(execution_id="exec-"+uuid4().hex, task_id=task.task_id,
+            capability=CapabilityType.FACT_RETRIEVAL, tool_name="query_model_metrics", result_version="1",
+            status="REJECTED", started_at=now, completed_at=now,
+            error=ExecutionError(category="VALIDATION", code="METRICS_DEFINITION_MISMATCH",
+                message="查询未关联可用的正式指标口径与精确窗口", retryable=False))
     started = datetime.now(timezone.utc)
     try:
         async with asyncio.timeout(runtime.timeout_seconds):

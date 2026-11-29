@@ -114,6 +114,8 @@ async def history_turns(session, conversation_id, actor, *, after_turn=0, limit=
         read_groups = {identity:_read_pairs(list(group)) for identity, group in groupby(read_rows, key=lambda r:r.turn_id)}
     for row, decision_row in rows:
         response = read_response(row)
+        if response.investigation_id is not None:
+            continue  # 案件追问同样不能经普通历史或摘要绕过数据权限。
         if row.action == "ENTRY_DECISION":
             from .action_repository import read_decision
             from .contracts import ChatDraft

@@ -7,14 +7,14 @@ from risk_platform.workflow.contracts import InvestigationPlan
 
 
 class PlanningCandidate(LedgerContract):
-    schema_version: Literal[2] = 2
+    schema_version: Literal[4] = 4
     plan: InvestigationPlan
 
 
 class PlanningInput(LedgerContract):
     """初始规划阶段输入；仅固定规划本身，不预先固定后续阶段配置。"""
 
-    schema_version: Literal[2] = 2
+    schema_version: Literal[4] = 4
     execution: RunIdentity
     planning_model: Identity
     planning_input_digest: Digest

@@ -7,16 +7,16 @@ from risk_platform.workflow.contracts import CapabilityType
 from risk_platform.workflow.knowledge_tool import knowledge_execution
 from risk_platform.workflow.runtime import InvestigationAction
 from . import repository as ledger
-from .business_inputs import AttemptAttribution, ToolAttemptAttribution
+from .business_inputs import ToolAttemptAttribution
 from .contracts import AcceptedPlan, canonical_json, input_digest
 from .planning_contracts import PlanningCandidate, PlanningInput
 from .planning_models import PlanningAttemptRow, PlanningRunRow
 
 
 def read_spec(row) -> PlanningInput:
-    """只读取当前 v2 规划输入；拒绝旧格式而不隐式转换。"""
-    if row.schema_version != 2:
-        raise ledger.LedgerIntegrityError("仅支持 v2 规划记录，旧版本不能恢复")
+    """只读取带稳定实例身份的规划输入，不隐式升级历史。"""
+    if row.schema_version != 4:
+        raise ledger.LedgerIntegrityError("仅支持子 Agent 规划协议，旧单次工具计划不能恢复")
     return ledger._read(row, PlanningInput)
 
 
@@ -52,7 +52,7 @@ def validate(value, spec, source):
         raise ValueError("计划目标、任务目标和预期结果不能为空")
     from risk_platform.execution.tools import TOOL_DEFINITIONS
     allowed = set(source.available_capabilities) & {d.capability for d in TOOL_DEFINITIONS.values()}
-    if any(t.capability not in allowed for t in plan.tasks):
+    if any(not any(TOOL_DEFINITIONS[n].capability in allowed for n in t.agent_definition.tools) for t in plan.tasks):
         raise ValueError("初始计划只能使用当前调查允许的知识检索能力")
     # 只构造待接受值做校验；此处不会写入正式计划。
     return AcceptedPlan(investigation_id=spec.execution.investigation_id,

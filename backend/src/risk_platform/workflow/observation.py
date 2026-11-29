@@ -37,13 +37,6 @@ class ToolObservationSource(ObservationContract):
     reference: dict  # 由该执行工具注册的 reference_model 和校验函数验证。
 
 
-class LegacyFinding(ObservationContract):
-    statement: _NonBlankString
-    execution_refs: tuple[_NonBlankString, ...] = Field(min_length=1)
-    sources: tuple[ObservationSource, ...] = Field(min_length=1)
-    limitation: _NonBlankString
-
-
 class ObservationNote(ObservationContract):
     text: _NonBlankString
     execution_refs: tuple[_NonBlankString, ...] = Field(min_length=1)
@@ -79,40 +72,12 @@ class ExecutionObservation(ObservationContract):
     execution_id: _NonBlankString
     task_id: _NonBlankString
     status: ExecutionStatus
-    outcome: Literal["KNOWLEDGE_AVAILABLE", "NO_HITS", "RESULT_AVAILABLE", "EMPTY_RESULT", "EXECUTION_FAILED", "EXECUTION_REJECTED"]
+    outcome: Literal["RESULT_AVAILABLE", "EMPTY_RESULT", "EXECUTION_FAILED", "EXECUTION_REJECTED"]
 
 
 class ObservationError(ObservationContract):
     code: _NonBlankString
     message: _NonBlankString
-
-
-class LegacyRoundObservation(ObservationContract):
-    observation_id: _NonBlankString
-    created_at: AwareDatetime
-    status: Literal["SUCCEEDED", "INCONCLUSIVE"]
-    # 系统固定认知边界，没有当前根因、证据准入或案件关闭字段。
-    knowledge_scope: Literal["HISTORICAL_KNOWLEDGE_ONLY"] = "HISTORICAL_KNOWLEDGE_ONLY"
-    execution_refs: tuple[_NonBlankString, ...] = Field(min_length=1)
-    execution_summaries: tuple[ExecutionObservation, ...] = Field(min_length=1)
-    findings: tuple[LegacyFinding, ...] = ()
-    knowledge_gaps: tuple[ObservationNote, ...] = ()
-    next_step_suggestions: tuple[ObservationNote, ...] = ()
-    narrative: _NonBlankString
-    error: ObservationError | None = None
-
-    @model_validator(mode="after")
-    def validate_outcome(self) -> Self:
-        if self.status == "SUCCEEDED" and self.error is not None:
-            raise ValueError("成功解释不能包含错误")
-        if self.status == "INCONCLUSIVE" and (
-            self.error is None or self.findings or self.next_step_suggestions
-        ):
-            raise ValueError("不确定解释必须说明原因，不能保留部分模型发现或建议")
-        ids = [summary.execution_id for summary in self.execution_summaries]
-        if len(ids) != len(set(ids)) or tuple(ids) != self.execution_refs:
-            raise ValueError("系统执行摘要必须与本轮执行引用逐项对应")
-        return self
 
 
 class RoundObservation(ObservationDraft):
@@ -122,7 +87,7 @@ class RoundObservation(ObservationDraft):
     created_at: AwareDatetime
     status: Literal["SUCCEEDED", "INCONCLUSIVE"]
     knowledge_scope: Literal["HISTORICAL_KNOWLEDGE_ONLY", "TOOL_RESULTS_ONLY"] = "HISTORICAL_KNOWLEDGE_ONLY"
-    execution_summaries: tuple[ExecutionObservation, ...] = Field(min_length=1)
+    execution_summaries: tuple[ExecutionObservation, ...]
     error: ObservationError | None = None
 
     @property
@@ -143,24 +108,28 @@ class RoundObservation(ObservationDraft):
         return self
 
 
-def validate_round_inputs(plan: InvestigationPlan, results: list[TaskExecutionResult]):
+def validate_round_inputs(plan: InvestigationPlan, results: list[TaskExecutionResult], *, agent_results=()):
     """验证本轮任务/结果一一关联及结束状态，返回重验后的独立副本。"""
     plan = InvestigationPlan.model_validate_json(plan.model_dump_json())
     results = [TaskExecutionResult.model_validate_json(r.model_dump_json()) for r in results]
     task_ids = [t.task_id for t in plan.tasks]
-    execution_ids = [r.execution_id for r in results]
-    if (not task_ids or any(not key.strip() for key in task_ids)
-            or len(task_ids) != len(set(task_ids)) or len(execution_ids) != len(set(execution_ids))
-            or [r.task_id for r in results] != task_ids):
-        raise ObservationIntegrityError("本轮正式任务与执行结果必须按顺序一一关联且身份唯一")
-    for task, result in zip(plan.tasks, results, strict=True):
-        expected = TaskStatus.COMPLETED if result.status == ExecutionStatus.SUCCEEDED else TaskStatus.FAILED
-        if task.capability != result.capability or task.status != expected:
-            raise ObservationIntegrityError("正式任务能力或状态与执行事实不一致")
-        if isinstance(result.payload, KnowledgeExecutionPayload):
-            context_ids = [context.context_id for context in result.payload.resolved.contexts]
-            if len(context_ids) != len(set(context_ids)):
-                raise ObservationIntegrityError("同一次执行的上下文 ID 不能重复")
+    if not task_ids or len(set(task_ids)) != len(task_ids):
+        raise ObservationIntegrityError("正式任务身份为空或重复")
+    if any(t.status not in (TaskStatus.COMPLETED, TaskStatus.PARTIAL, TaskStatus.FAILED) for t in plan.tasks):
+        raise ObservationIntegrityError("解释只能读取已形成任务结果的计划")
+    ids = [r.execution_id for r in results]
+    if any(t.resume_from for t in plan.tasks):
+        from risk_platform.execution.agent_contracts import AgentResult
+        outcomes = [r if isinstance(r, AgentResult) else AgentResult.model_validate(r) for r in agent_results]
+        if [r.task_id for r in outcomes] != task_ids or list(dict.fromkeys(
+                ref for r in outcomes for ref in r.execution_refs)) != ids:
+            raise ObservationIntegrityError("续接证据必须与全部任务的正式结果引用顺序一致")
+    if len(set(ids)) != len(ids) or (not any(t.resume_from for t in plan.tasks) and any(r.task_id not in task_ids for r in results)):
+        raise ObservationIntegrityError("执行结果身份重复或不属于本计划")
+    order = {task_id: i for i, task_id in enumerate(task_ids)}
+    # 续接包含历史任务证据，具体归属及顺序由账本按正式任务结果引用核验。
+    if not any(t.resume_from for t in plan.tasks) and [order[r.task_id] for r in results] != sorted(order[r.task_id] for r in results):
+        raise ObservationIntegrityError("工具结果必须按正式任务顺序组织")
     return plan, results
 
 
@@ -171,10 +140,10 @@ def summarize_executions(results):
     for result in results:
         if result.status == ExecutionStatus.SUCCEEDED:
             from risk_platform.execution.tools import tool_definition
-            definition = tool_definition(result.tool_name or "knowledge_search")
+            definition = tool_definition(result.tool_name)
             payload = definition.result_model.model_validate(result.payload.model_dump() if isinstance(result.payload, BaseModel) else result.payload)
             items = definition.to_observation_items(payload)
-            outcome = ("KNOWLEDGE_AVAILABLE" if items else "NO_HITS") if result.tool_name is None else ("RESULT_AVAILABLE" if items else "EMPTY_RESULT")
+            outcome = "RESULT_AVAILABLE" if items else "EMPTY_RESULT"
         else:
             outcome = "EXECUTION_REJECTED" if result.status == ExecutionStatus.REJECTED else "EXECUTION_FAILED"
         summaries.append(ExecutionObservation(execution_id=result.execution_id, task_id=result.task_id,
@@ -186,9 +155,8 @@ def summarize_executions(results):
 #     outcome="RESULT_AVAILABLE",
 # )
 # 这只说明：哪个任务的哪次执行成功了，而且有材料。 不说明材料证明了什么。
-        if outcome not in ("KNOWLEDGE_AVAILABLE", "RESULT_AVAILABLE"):
-            text = {"NO_HITS": "知识检索正常完成但没有命中，不代表不存在相关知识。",
-                    "EXECUTION_REJECTED": "知识执行被拒绝，本任务尚未完成知识查询。",
+        if outcome not in ("RESULT_AVAILABLE",):
+            text = {"EXECUTION_REJECTED": "知识执行被拒绝，本任务尚未完成知识查询。",
                     "EXECUTION_FAILED": "本任务执行失败，不能据此判断没有类似案例。",
                     "EMPTY_RESULT": "工具正常完成但没有可解释结果。"}[outcome]
             gaps.append(ObservationNote(text=text, execution_refs=(result.execution_id,)))
@@ -223,6 +191,10 @@ def build_observation_input(plan, results, *, planning_input=None, previous_obse
 # ```
 # 它**不执行工具、不生成结论、不修改数据库结果**。
 
+class ResultRangeError(ValueError):
+    """模型给出的分页范围不存在；与账本损坏、协议错误分别处理。"""
+
+
 def result_page(result, *, start_item=0, max_tokens=3000):
     """分页读取已提交结果的完整项，保留状态；调用方负责案件和工具权限。"""
     from risk_platform.execution.tools import tool_definition
@@ -232,7 +204,7 @@ def result_page(result, *, start_item=0, max_tokens=3000):
                 outcome=summary.outcome, start_item=start_item, items=[])
     units = []
     if result.payload is not None:
-        definition = tool_definition(result.tool_name or "knowledge_search")
+        definition = tool_definition(result.tool_name)
         payload = definition.result_model.model_validate(
             result.payload.model_dump() if isinstance(result.payload, BaseModel) else result.payload)
         units = definition.to_observation_items(payload)
@@ -242,7 +214,7 @@ def result_page(result, *, start_item=0, max_tokens=3000):
     if result.error is not None:
         page["error"] = result.error.model_dump(mode="json")
     if start_item < 0 or start_item > len(units) or (start_item == len(units) and start_item != 0):
-        raise ValueError("结果项范围不存在")
+        raise ResultRangeError("结果项范围不存在")
     end = start_item
     for unit in units[start_item:]:
         candidate = page | dict(items=[*page["items"], unit], next_item=end+1, total_items=len(units))
@@ -276,7 +248,8 @@ def project_tool_results(results, *, max_tokens=TOOL_OBSERVATION_TOKENS,
     summaries, _ = summarize_executions(results)
     for result, summary in zip(results, summaries, strict=True):
         item = dict(execution_id=result.execution_id, task_id=result.task_id,
-                    tool_name=result.tool_name or "knowledge_search", status=result.status.value,
+                    tool_name=result.tool_name, status=result.status.value,
+                    completed_at=result.completed_at.isoformat(),
                     outcome=summary.outcome, items=[], omitted_items=0)
         units = []
         if result.payload is not None:
@@ -321,7 +294,7 @@ def validate_observation_draft(draft: ObservationDraft, results):
             if result.status != ExecutionStatus.SUCCEEDED:
                 raise ObservationIntegrityError("失败或拒绝执行不能支持发现")
             from risk_platform.execution.tools import tool_definition
-            definition = tool_definition(result.tool_name or "knowledge_search")
+            definition = tool_definition(result.tool_name)
             reference = source.reference if isinstance(source, ToolObservationSource) else source.model_dump(
                 mode="json", exclude={"execution_id"})
             payload = definition.result_model.model_validate(
@@ -354,9 +327,3 @@ def inconclusive_observation(results, code, message):
         execution_summaries=summaries, findings=(), unresolved_questions=(), action="STOP",
         stop_reason=message, error=ObservationError(code=code, message=message),
     )
-
-
-def read_observation(value):
-    """仅历史回查接受旧格式，不为旧记录伪造推进建议。"""
-    contract = RoundObservation if value.get("schema_version") == 2 else LegacyRoundObservation
-    return contract.model_validate(value)

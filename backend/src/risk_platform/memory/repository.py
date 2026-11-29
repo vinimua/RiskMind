@@ -6,7 +6,6 @@ from sqlalchemy import select, text
 from risk_platform.workflow import access
 from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.contracts import RoundRecord, canonical_json, input_digest
-from risk_platform.workflow.persistence.business_inputs import business_projection
 from risk_platform.workflow.persistence.models import ResultRow, OperationRow, RoundRow
 from .contracts import MemoryRecord, ContextSnapshot, MemoryScope, MemoryContent
 from .models import CaseMemoryRow, ContextSnapshotRow
@@ -40,6 +39,10 @@ async def capture_observation(session, result):
     artifact = ledger.read_artifact(stored)
     if artifact.observation is None:
         raise ledger.LedgerIntegrityError("记忆来源不是 Observation")
+    observation = artifact.observation
+    # 没有工具执行且没有发现、待办时，只有流程结束事实；无需创建空记忆。
+    if not (observation.execution_summaries or observation.findings or observation.unresolved_questions):
+        return None
     operation = ledger.read_operation(await session.get(OperationRow, stored.operation_key))
     memory = extract_memory(investigation_id=operation.investigation_id,
         source_result_id=stored.result_id, observation=artifact.observation)
@@ -71,7 +74,7 @@ async def _authorize_memory(session, row, runtime):
     if result is None:
         raise ledger.LedgerIntegrityError("记忆来源结果缺失")
     operation = ledger.read_operation(await session.get(OperationRow, result.operation_key))
-    facts = await access.read_operation_history(session, business_projection(operation), context=historical_runtime)
+    facts = await access.read_operation_history(session, operation, context=historical_runtime)
     matches = [fact.artifact.observation for fact in facts or ()
                if fact.artifact is not None and fact.attempt_id == result.attempt_id]
     if len(matches) != 1 or matches[0] is None:

@@ -13,8 +13,8 @@ from sqlalchemy import select
 from risk_platform.execution import tools
 from risk_platform.execution.contracts import TaskExecutionResult
 from risk_platform.workflow.invocation import InvestigationInvocation
-from test_ledger_postgres import database, pytestmark
-from test_recovery_postgres import resources, seed, context, ProcessLost
+from postgres_support import database, pytestmark
+from workflow_runner_support import resources, seed, context, ProcessLost
 
 
 class Args(BaseModel):
@@ -43,7 +43,7 @@ def install(monkeypatch, events, remote, name):
     def result(task, material, action_id):
         now = datetime.now(timezone.utc)
         return TaskExecutionResult(execution_id="exec-" + action_id, task_id=task.task_id,
-            capability=task.capability, tool_name=name, result_version="1", status="SUCCEEDED",
+            capability="KNOWLEDGE_RETRIEVAL", tool_name=name, result_version="1", status="SUCCEEDED",
             started_at=now, completed_at=now, payload={"target": material.target, "value": name})
     async def execute(config: RunnableConfig, **arguments):
         cfg = config["configurable"]
@@ -219,7 +219,7 @@ def test_report_export_uses_committed_observation_and_download_authorization(dat
     from risk_platform.workflow.contracts import InitialPlanningInput, UserQuery, InvestigationTask, InvestigationPlan
     from risk_platform.workflow.persistence import repository as ledger
     from risk_platform.workflow.persistence.contracts import InvestigationRecord, RoundRecord, AcceptedPlan
-    from test_recovery_postgres import Agent as KnowledgeAgent, retrieval
+    from workflow_runner_support import Agent as KnowledgeAgent, retrieval
     class ReportAgent(KnowledgeAgent):
         def initial_plan(self, source, **kwargs):
             return InvestigationPlan(goal="Export committed findings", tasks=[InvestigationTask(
@@ -311,6 +311,12 @@ def test_uncertain_action_requires_authorized_evidence_or_external_verification(
                 await actions.resolve(sessions, action_id, actor="A", authorize=call.runtime.authorize_resource, resolution=resolution)
             else:
                 remote["unknown"] = False
+            from datetime import timedelta
+            class BehindDatabase(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) - timedelta(days=1)
+            monkeypatch.setattr(actions, "datetime", BehindDatabase)
             completed = await runner.ainvoke(plan_id="P", context=call)
             assert completed["task_execution_results"][0].status == "SUCCEEDED" and events.count("execute") == 1
     asyncio.run(scenario())

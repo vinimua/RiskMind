@@ -6,6 +6,7 @@ from typing import Self
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from risk_platform.agents.subagents import AgentDefinition
 
 
 class CapabilityType(StrEnum):
@@ -19,25 +20,13 @@ class TaskStatus(StrEnum):
     RUNNING = "RUNNING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
+    PARTIAL = "PARTIAL"
 
 
 class UserQuery(BaseModel):
     query: str
     model_id: str | None = None
     time_window: str | None = None
-
-
-class LegacyMonitoringAlert(BaseModel):
-    """仅用于读取已有调查输入；保留旧字符串窗口，不猜测其时区和起止时间。"""
-    model_config = ConfigDict(extra="forbid")
-    alert_id: str
-    model_id: str
-    metric: str
-    symptom: str
-    time_window: str
-    current_value: float
-    reference_value: float
-    triggered_at: datetime
 
 
 class MonitoringAlert(BaseModel):
@@ -67,7 +56,7 @@ class MonitoringAlert(BaseModel):
 
 class InitialPlanningInput(BaseModel):
     user_query: UserQuery | None = None
-    monitoring_alert: MonitoringAlert | LegacyMonitoringAlert | None = None
+    monitoring_alert: MonitoringAlert | None = None
     available_capabilities: list[CapabilityType]
 
     @model_validator(mode="after")
@@ -87,12 +76,23 @@ class SkillMaterialRef(BaseModel):
 
 
 class InvestigationTask(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     task_id: str = Field(default_factory=lambda: str(uuid4()))
+    agent_id: str = Field(default_factory=lambda: "agent-" + uuid4().hex, min_length=1, max_length=128)
+    resume_from: str | None = Field(default=None, min_length=1, max_length=128)
     objective: str
-    capability: CapabilityType
+    agent_name: str
+    agent_definition: AgentDefinition
+    agent_materials: tuple[dict, ...] = ()
     expected_result: str
     skill_refs: tuple[SkillMaterialRef, ...] = ()
     status: TaskStatus = TaskStatus.PENDING
+
+    @model_validator(mode="after")
+    def selected_agent(self):
+        if self.agent_name != self.agent_definition.name:
+            raise ValueError("任务执行者与正式定义不一致")
+        return self
 
 
 class InvestigationPlan(BaseModel):

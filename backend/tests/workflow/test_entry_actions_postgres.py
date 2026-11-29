@@ -3,13 +3,15 @@ import asyncio
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
-from test_ledger_postgres import database, pytestmark
-from test_recovery_postgres import resources, retrieval, seed
+from postgres_support import database, pytestmark
+from workflow_runner_support import resources, retrieval, seed
 from test_entrypoints_postgres import Planner, service
 from risk_platform.conversations.contracts import ChatRequest, ChatDraft, ToolInvocation, EntryConfirmation
 from risk_platform.conversations.models import ChatTurnRow, EntryDecisionRow
 from risk_platform.conversations.repository import ChatConflictError
 from risk_platform.workflow.persistence.models import InvestigationRow
+from risk_platform.conversations.delegation import DelegationRow, due
+from delegation_helpers import process
 
 class Decider:
     def __init__(self,result): self.result=result;self.calls=[]
@@ -50,6 +52,8 @@ def test_start_requires_confirmation_then_reuses_one_real_runner(database,monkey
             result=await app.execute_entry(pending.turn_id,actor="A")
             assert result.status=="SUCCEEDED" and result.result.status=="SUCCEEDED"
             assert result.investigation_id==pending.investigation_id and await count_cases(sessions)==1
+            assert not agent.events
+            await process(app, (await due(sessions))[0])
             assert agent.events==["initial-plan","query:T0","search:T0","query:T1","search:T1","observation"]
             events=list(agent.events)
             assert await app.execute_entry(pending.turn_id,actor="A")==result
@@ -118,18 +122,20 @@ def test_unknown_interruption_keeps_stable_case_and_never_restarts(database,monk
             pending=await app.prepare_entry(ChatRequest(request_id="crash",message="调查 M"),actor="A")
             await app.confirm_entry(pending.turn_id,confirmation(pending),actor="A")
             calls=[]
-            async def lost(actor,case): calls.append(case);raise ProcessLost()
+            async def lost(actor,case,**kwargs): calls.append(case);raise ProcessLost()
             monkeypatch.setattr(app,"_run_case",lost)
-            with pytest.raises(ProcessLost): await app.execute_entry(pending.turn_id,actor="A")
+            await app.execute_entry(pending.turn_id,actor="A")
+            identity = (await due(sessions))[0]
+            with pytest.raises(ProcessLost): await process(app, identity)
             current=await app.inspect_entry(pending.turn_id,actor="A")
-            assert current.status=="STARTED" and current.result is None
+            assert current.status=="SUCCEEDED" and current.result is not None
             assert current.investigation_id==pending.investigation_id and await count_cases(sessions)==1
-            assert (await app.execute_entry(pending.turn_id,actor="A")).status=="STARTED" and len(calls)==1
+            assert (await app.execute_entry(pending.turn_id,actor="A")).status=="SUCCEEDED" and len(calls)==1
             assert len(decider.calls)==1
             with pytest.raises(DBAPIError):
                 async with sessions.begin() as session:
                     await session.execute(text("UPDATE chat_entry_decisions SET status='SUCCEEDED' WHERE turn_id=:t"),{"t":pending.turn_id})
-            assert (await app.inspect_entry(pending.turn_id,actor="A")).status=="STARTED"
+            assert (await app.inspect_entry(pending.turn_id,actor="A")).status=="SUCCEEDED"
     asyncio.run(scenario())
 
 
@@ -145,6 +151,10 @@ def test_concurrent_confirmation_and_execution_has_one_claim(database,monkeypatc
             results=await asyncio.gather(advance(),advance())
             assert {result.status for result in results}<={"STARTED","SUCCEEDED"}
             assert (await app.inspect_entry(pending.turn_id,actor="A")).status=="SUCCEEDED"
+            assert not agent.events
+            identities = await due(sessions)
+            assert len(identities) == 1
+            await asyncio.gather(process(app, identities[0]), process(app, identities[0]))
             assert await count_cases(sessions)==1 and agent.events.count("initial-plan")==1
     asyncio.run(scenario())
 
@@ -160,10 +170,15 @@ def test_model_failure_and_dependency_uncertainty_are_not_retried(database,monke
             decider.result=proposal()
             pending=await app.prepare_entry(ChatRequest(request_id="uncertain",message="调查 M"),actor="A")
             await app.confirm_entry(pending.turn_id,confirmation(pending),actor="A")
-            async def failed_call(*_): raise RuntimeError("PRIVATE-runner")
+            async def failed_call(*_, **kwargs): raise RuntimeError("PRIVATE-runner")
             monkeypatch.setattr(app,"_run_case",failed_call)
             result=await app.execute_entry(pending.turn_id,actor="A")
-            assert result.status=="UNCERTAIN" and result.result.error_code=="DEPENDENCY"
+            assert result.status=="SUCCEEDED" and result.result.error_code is None
+            identity = (await due(sessions))[0]
+            await process(app, identity)
+            async with sessions() as session:
+                work = await session.get(DelegationRow, identity)
+                assert work.phase == "FAILED" and work.error == "RuntimeError"
             assert "PRIVATE" not in result.result.model_dump_json()
             assert await app.execute_entry(pending.turn_id,actor="A")==result
             assert await count_cases(sessions)==1
@@ -185,14 +200,14 @@ def test_runner_committed_but_response_commit_failed_can_be_located(database,mon
             with pytest.raises(RuntimeError): await app.execute_entry(pending.turn_id,actor="A")
             monkeypatch.setattr(actions,"finish",original)
             view=await app.inspect_entry(pending.turn_id,actor="A")
-            assert view.status=="STARTED" and view.investigation_id==pending.investigation_id
+            assert view.status=="READY" and view.investigation_id==pending.investigation_id
             assert view.result is None and await count_cases(sessions)==1
             events=list(agent.events)
-            assert (await app.execute_entry(pending.turn_id,actor="A")).status=="STARTED"
+            assert not await due(sessions)  # 回答提交失败时，委派也一起回滚。
+            assert (await app.execute_entry(pending.turn_id,actor="A")).status=="SUCCEEDED"
             assert agent.events==events
-            # 运维依据原 turn 得到案件身份后，原 Runner 本身能复用已提交事实；聊天不自动重试。
-            await app._run_case("A",view.investigation_id)
-            assert agent.events==events
+            await process(app, (await due(sessions))[0])
+            assert agent.events.count("initial-plan") == 1
     asyncio.run(scenario())
 
 
