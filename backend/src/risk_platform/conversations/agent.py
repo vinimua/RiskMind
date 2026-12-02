@@ -23,12 +23,14 @@ investigation_report 是已授权的固定调查回报，可以解释和追问�
 conversation_summary 是较早对话的有损摘要，只补充背景；不能授权、确认实时状态或代替本次明确目标。
 个人记忆目录只有摘要，相关时用 read_memory 读取正文；没有需要时直接回答，不重复读取。
 旧正文可能被移出；需要精确原话时用 read_chat_history 回查当前会话。正文有 next_paragraph 时尚未读完，可续读。
+本轮笔记旧正文可用 source_turn_number 和 source_read_interaction 作为 read_chat_history 的轮次与 read_interaction，回查保存版本；摘要不是证据正文。
 普通咨询直接回答；动作或目标不明确、目标冲突、多项行动时先追问，不请求入口动作。
 否定、假设、引用示例和“应该怎么排查”不表示要求启动调查。
 实时案件状态必须通过进度工具读取。目标只能来自本次消息或 explicit_target，不能从记忆猜测。
 启动调查的 tool call 只是请求，尚需服务器取得显式确认、鉴权并执行。
 不支持继续已有调查、训练、审批、发布或回滚，不得改写为启动新调查。
 调用入口工具只返回原生 tool_calls，不混合正文或编造结果；读取个人记忆后继续当前决策。
+所有工具每次只调用一个，读取结果返回后再决定是否继续读取；不得一次批量请求多个结果。
 普通回答返回 JSON：{"answer":"回答或追问","memory_candidate":null}。
 只有新出现的稳定偏好、明确纠正、个人背景或要求记住时，memory_candidate 才写简短维护建议。
 临时要求、重复信息、案件事实不进入个人长期记忆，不提取密码、密钥或令牌。
@@ -75,7 +77,7 @@ async def read_memory_document(note_id: str, config: RunnableConfig, start_parag
 @tool("read_chat_history", args_schema=ReadChatHistoryRequest)
 async def read_chat_history(from_turn: int, to_turn: int, config: RunnableConfig,
                             read_interaction: int | None = None, start_paragraph: int = 0):
-    """按完整问答回查当前会话原文；next_turn 非空时仍有后续内容。"""
+    """回查完整旧问答；指定 read_interaction 可读取本轮或旧轮保存的笔记快照。"""
     return await config["configurable"]["reader"](from_turn, to_turn, config["configurable"]["body_budget"],
                                                 read_interaction, start_paragraph)
 
@@ -128,7 +130,7 @@ CANCELLED 表示已停止后续工作，不代表撤销已完成动作；FAILED 
             HumanMessage(content=material.model_dump_json())]
         if request_tokens(messages) > available_input_tokens(CHAT_OUTPUT_TOKENS):
             raise ContextBudgetExceeded("正式回报材料超过解释预算")
-        with observation("delegation-report", model=self.model):
+        with observation("delegation-report", model=self.model, request=True):
             response = await self.tool_model.ainvoke(messages, response_format={"type":"json_object"},
                                                     max_tokens=CHAT_OUTPUT_TOKENS)
             record_langchain_usage(response)
@@ -141,23 +143,26 @@ CANCELLED 表示已停止后续工作，不代表撤销已完成动作；FAILED 
         return value.answer
 
 # _dialogue()	绑定 read_memory，处理“请求正文 → 返回正文 → 再调用模型”的有界循环
-    async def _dialogue(self, messages, *, tools, memory_index, read_memory,
-                        read_history=None, record_read=None, fit_history=None, complete_notes=False,
+    async def _dialogue(self, messages, *, usage_stage, tools, memory_index, read_memory,
+                        read_history=None, record_read=None, fit_context=None, complete_notes=False,
                         read_investigation=None):
         """聊天与维护共用有界读取，不执行入口动作，也不写笔记。"""
         offered = {item["note_id"]: item["version"] for item in memory_index}
         loaded, ids, body_tokens = {}, set(), 0
         available = available_input_tokens(CHAT_OUTPUT_TOKENS)
         for step in range(9):
-            if request_tokens(messages, tools) > available and fit_history is not None:
-                # 当前读取配对保持完整，只整理较早问答；新边界由应用层先提交再返回。
-                initial = await fit_history(request_tokens(messages[2:]))
-                messages = [*initial, *messages[2:]]
+            if fit_context is not None:
+                messages = await fit_context(messages, tools, reserve=0)
             if request_tokens(messages, tools) > available:
                 raise ContextBudgetExceeded("聊天输入超过预算")
             model = self.tool_model.bind_tools(tools, tool_choice="auto", parallel_tool_calls=False) if tools else self.tool_model
-            response = await model.ainvoke(messages, response_format={"type":"json_object"}, max_tokens=CHAT_OUTPUT_TOKENS)
-            record_langchain_usage(response)
+            # 工具请求走原生 tool_calls；最终正文仍由现有 JSON 契约校验，不使用 SDK 的 strict 自动解析。
+            options = {"max_tokens": CHAT_OUTPUT_TOKENS}
+            if not tools:
+                options["response_format"] = {"type": "json_object"}
+            with observation(usage_stage, model=self.model, request=True):
+                response = await model.ainvoke(messages, **options)
+                record_langchain_usage(response)
             # 看模型是否请求读取记忆。
             reads = [c for c in response.tool_calls if c["name"] in {"read_memory", "read_chat_history", "read_investigation_result"}]
             if not reads:
@@ -182,11 +187,11 @@ CANCELLED 表示已停止后续工作，不代表撤销已完成动作；FAILED 
                 raise ValueError("记忆读取调用标识重复")
             ids.add(call["id"])
             # 给返回结构和工具协议预留空间；空间不足时先整理旧问答，不先读入再截断。
-            # 本轮已读正文可能仍支撑最终回答，优先整理旧会话，不移出当前读取配对。
+            # 最新读取配对受到保护；较早的可补读正文允许移出。
             free = available - request_tokens([*messages, response], tools) - 512
-            if free < min(4000, available//3) and fit_history is not None:
-                initial = await fit_history(request_tokens([*messages[2:], response]) + min(4000, available//3) + 512)
-                messages = [*initial, *messages[2:]]
+            if free < min(4000, available//3) and fit_context is not None:
+                messages = await fit_context(messages, tools,
+                    reserve=request_tokens([response]) + 512)
                 free = available - request_tokens([*messages, response], tools) - 512
             if free <= 0:
                 raise ContextBudgetExceeded("当前工具交互没有可用正文空间")
@@ -207,8 +212,11 @@ CANCELLED 表示已停止后续工作，不代表撤销已完成动作；FAILED 
                     raise ValueError("未开放案件结果读取")
                 args = ReadInvestigationResultRequest.model_validate(call["args"])
                 key = ("investigation", args.result_id, args.start_item)
-                result = await read_investigation_result.ainvoke(args.model_dump(),
-                    config={"configurable":{"reader":read_investigation,"body_budget":budget}})
+                if key in loaded:
+                    result = loaded[key]
+                else:
+                    result = await read_investigation_result.ainvoke(args.model_dump(),
+                        config={"configurable":{"reader":read_investigation,"body_budget":budget}})
             else:
                 if read_history is None:
                     raise ValueError("当前阶段没有开放聊天历史读取")
@@ -233,37 +241,35 @@ CANCELLED 表示已停止后续工作，不代表撤销已完成动作；FAILED 
 
     async def decide(self, message, *, history, memory_index, read_memory, summary=None,
                      tool_names=ENTRY_TOOL_NAMES, investigation_id=None, model_id=None,
-                     read_history=None, record_read=None, fit_history=None, investigation_report=None,
+                     read_history=None, record_read=None, fit_context=None, investigation_report=None,
                      read_investigation=None):
         messages, tools = entry_request(message, history=history, summary=summary, memory_index=memory_index,
             tool_names=tool_names, investigation_id=investigation_id, model_id=model_id,
             history_reader=read_history is not None, investigation_report=investigation_report)
-        with observation("entry-decision", model=self.model):
-            response = await self._dialogue(messages, tools=tools, memory_index=memory_index, read_memory=read_memory,
-                read_history=read_history, record_read=record_read, fit_history=fit_history,
-                read_investigation=read_investigation)
-            return parse_entry_decision(response, offered_names=tool_names)
+        response = await self._dialogue(messages, usage_stage="entry-decision", tools=tools, memory_index=memory_index, read_memory=read_memory,
+            read_history=read_history, record_read=record_read, fit_context=fit_context,
+            read_investigation=read_investigation)
+        return parse_entry_decision(response, offered_names=tool_names)
 
     async def maintain(self, candidate, *, index, read_memory):
         # agent.maintain()       → 让模型提出修改建议
-        with observation("personal-memory-maintenance", model=self.model):
-            messages = [SystemMessage(content=MAINTENANCE_PROMPT), HumanMessage(content=json.dumps(
-                {"candidate":candidate,"personal_memory_index":index}, ensure_ascii=False))]
-            tools = [convert_to_openai_tool(read_memory_document)] if index else []
-            # agent._dialogue()      → 负责模型与记忆读取工具之间的循环
-            response = await self._dialogue(messages, tools=tools, memory_index=index, read_memory=read_memory,
-                                            complete_notes=True)
-            if (response.tool_calls or response.invalid_tool_calls or response.additional_kwargs.get("refusal")
-                or response.response_metadata.get("finish_reason") != "stop"):
-                raise ValueError("记忆维护没有完整结果")
-            return NoteChange.model_validate(_json_object(response.content))
+        messages = [SystemMessage(content=MAINTENANCE_PROMPT), HumanMessage(content=json.dumps(
+            {"candidate":candidate,"personal_memory_index":index}, ensure_ascii=False))]
+        tools = [convert_to_openai_tool(read_memory_document)] if index else []
+        # agent._dialogue()      → 负责模型与记忆读取工具之间的循环
+        response = await self._dialogue(messages, usage_stage="personal-memory-maintenance", tools=tools, memory_index=index, read_memory=read_memory,
+                                        complete_notes=True)
+        if (response.tool_calls or response.invalid_tool_calls or response.additional_kwargs.get("refusal")
+            or response.response_metadata.get("finish_reason") != "stop"):
+            raise ValueError("记忆维护没有完整结果")
+        return NoteChange.model_validate(_json_object(response.content))
 
         # 调用模型生成摘要：输入旧摘要和待压缩轮次，校验返回结构与摘要长度。
     async def summarize(self, previous_summary, turns):
         messages = summary_request(previous_summary, turns)
         if request_tokens(messages) > available_input_tokens(SUMMARY_OUTPUT_TOKENS):
             raise ContextBudgetExceeded("摘要生成输入超过预算，未调用模型")
-        with observation("conversation-compaction", model=self.model):
+        with observation("conversation-compaction", model=self.model, request=True):
             response = await self.tool_model.ainvoke(messages, response_format={"type":"json_object"},
                                                      max_tokens=SUMMARY_OUTPUT_TOKENS)
             record_langchain_usage(response)

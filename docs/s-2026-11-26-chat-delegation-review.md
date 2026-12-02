@@ -1,5 +1,7 @@
 # ChatAgent 委派调查与后台回报：实现审阅说明
 
+> 历史实现记录。当前启动与认证方式见 [README](../README.md#多用户-web-工作台)。
+
 本次把确认接口中的同步调查改成后台委派。ChatAgent 仍负责用户对话，原 InvestigationRunner 和 LangGraph 仍负责调查。本次没有实现调查内部的多个子 Agent 并行。
 
 ## 参考 Claude Code 的哪些部分

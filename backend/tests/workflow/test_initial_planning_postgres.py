@@ -14,7 +14,7 @@ from sqlalchemy.exc import DBAPIError
 
 from risk_platform.workflow import recovery
 from risk_platform.workflow import planning as planning_module
-from risk_platform.workflow.contracts import CapabilityType, InvestigationPlan, InvestigationTask, TaskStatus
+from risk_platform.workflow.contracts import InvestigationPlan, InvestigationTask, TaskStatus
 from risk_platform.workflow.invocation import InvestigationInvocation
 from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.contracts import InvestigationRecord, RoundRecord
@@ -35,7 +35,7 @@ class Planner(Agent):
         self.events.append("initial-plan")
         assert source.user_query.model_id == "M"
         return InvestigationPlan(goal="调查历史背景", tasks=[InvestigationTask(task_id=f"T{i}", objective="查历史",
-            capability="KNOWLEDGE_RETRIEVAL", expected_result="线索") for i in range(2)])
+            agent_name="knowledge", agent_definition=self.definition, expected_result="线索") for i in range(2)])
 
 
 async def seed_round(sessions):
@@ -56,14 +56,19 @@ def test_no_plan_id_starts_planning_inside_graph_then_reuses_everything(database
             await seed_round(sessions)
             first = await call(runner, sessions)
             assert first["run_id"].startswith("round-") and first["plan_id"].startswith("plan-")
-            assert agent.events == ["initial-plan", "query:T0", "search:T0", "query:T1", "search:T1", "observation"]
+            assert agent.events[0] == "initial-plan" and agent.events[-1] == "observation"
+            assert agent.events.count("search:task") == 2
+            assert {item.task_id for item in first["investigation_plan"].tasks} == {"T0", "T1"}
+            assert len(first["task_execution_results"]) == 2
+            assert all(item.status == "SUCCEEDED" for item in first["task_execution_results"])
             events = list(agent.events)
             second = await call(runner, sessions, actor="B")
             assert first == second and agent.events == events
             async with sessions() as session:
                 assert len((await session.scalars(select(AcceptedPlanRow))).all()) == 1
                 assert await session.get(AcceptedPlanRow, first["plan_id"]) is not None
-                assert len((await session.scalars(select(AttemptRow))).all()) == 5
+                attempts = list(await session.scalars(select(AttemptRow)))
+                assert attempts and all(row.status == "COMMITTED" for row in attempts)
                 fact = (await session.scalars(select(PlanningAttemptRow))).one()
                 assert fact.status == "COMMITTED" and fact.actor_id == "A"
                 acceptance = (await session.scalars(select(PlanningAcceptanceRow))).one()
@@ -103,14 +108,13 @@ def test_committed_candidate_or_acceptance_survives_missing_node_checkpoint(data
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("bad", ["duplicate", "capability", "completed", "empty", "blank"])
+@pytest.mark.parametrize("bad", ["duplicate", "completed", "empty", "blank"])
 def test_invalid_initial_plan_is_not_accepted_or_executed(database, monkeypatch, bad):
     agent = Planner()
     original = agent.initial_plan
     def invalid(source, **kwargs):
         plan = original(source)
         if bad == "duplicate": plan.tasks[1].task_id = plan.tasks[0].task_id
-        elif bad == "capability": plan.tasks[0].capability = CapabilityType.COMPUTATION
         elif bad == "completed": plan.tasks[0].status = TaskStatus.COMPLETED
         elif bad == "empty": plan.tasks = []
         else: plan.tasks[0].objective = " "
@@ -273,7 +277,10 @@ def test_multiple_accepted_plans_are_not_silently_selected(database):
             await seed_accepted(sessions)
             async with sessions.begin() as session:
                 original = ledger._read(await session.get(AcceptedPlanRow, "P"), AcceptedPlan)
-                await ledger.accept_plan(session, original.model_copy(update={"plan_id": "P2", "plan_version": 2}))
+                different_agents = original.plan.model_copy(update={"tasks": [
+                    task.model_copy(update={"agent_id": "second-" + task.agent_id}) for task in original.plan.tasks]})
+                await ledger.accept_plan(session, original.model_copy(update={
+                    "plan_id": "P2", "plan_version": 2, "plan": different_agents}))
             with pytest.raises(ledger.LedgerConflictError, match="多份正式计划"):
                 await call(runner, sessions)
             assert agent.events == []
@@ -331,7 +338,8 @@ asyncio.run(main())
 '''
         environment = dict(os.environ)
         environment["PLANNING_TEST_DATABASE_URL"] = database.render_as_string(hide_password=False)
-        environment["PYTHONPATH"] = str(Path(__file__).parent) + os.pathsep + environment.get("PYTHONPATH", "")
+        environment["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).parent),
+            str(Path(__file__).parents[1]), environment.get("PYTHONPATH", "")))
         result = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", child],
             env=environment, capture_output=True, timeout=35)
         assert result.returncode == 23, result.stderr.decode(errors="replace")

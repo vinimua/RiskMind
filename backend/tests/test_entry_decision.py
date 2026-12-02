@@ -27,13 +27,39 @@ def test_one_decision_binds_each_entry_tools_own_schema():
     assert len(model.calls) == 1
     sent = model.calls[0]
     assert sent["tool_choice"] == "auto" and sent["parallel_tool_calls"] is False
-    assert sent["response_format"] == {"type": "json_object"}
+    assert "response_format" not in sent
     assert len(sent["tools"]) == 2
     schemas = {d["function"]["name"]: d["function"]["parameters"] for d in sent["tools"]}
     for name, field in (("get_investigation_progress", "investigation_id"), ("start_investigation", "model_id")):
         assert set(schemas[name]["properties"]) == {field}
         assert schemas[name]["required"] == [field]
         assert schemas[name]["additionalProperties"] is False
+
+
+def test_native_tool_request_reaches_real_sdk_without_strict_autoparsing():
+    import httpx
+    from langchain_openai import ChatOpenAI
+    requests = []
+    def reply(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert "response_format" not in body and body["tools"]
+        return httpx.Response(200, json={"id":"completion-test", "object":"chat.completion", "created":0,
+            "model":"test-model", "choices":[{"index":0,"finish_reason":"tool_calls","message":{
+                "role":"assistant", "content":None,"tool_calls":[{"id":"start","type":"function",
+                    "function":{"name":"start_investigation","arguments":'{"model_id":"M"}'}}]}}],
+            "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
+            model = ChatOpenAI(model="test-model", api_key="test-key", base_url="https://example.test/v1",
+                http_async_client=http, max_retries=0)
+            try:
+                result = await ChatAgent("test-model", tool_model=model).decide("调查 M", history=[], memory_index=[], read_memory=None)
+                assert isinstance(result, ToolInvocation) and result.name == "start_investigation"
+            finally:
+                await model.root_async_client.close()
+    asyncio.run(scenario())
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("name,args", [

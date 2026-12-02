@@ -51,7 +51,7 @@ OBSERVATION_SYSTEM_PROMPT = """
 不得执行工具，不产生 Hypothesis、当前案件根因结论、Evidence 资格、生产阈值、审批或发布决定。
 历史报告只能解释为历史知识线索，绝不能声称已验证当前案件发生了相同原因。
 只返回符合 output_schema 的 JSON，不输出 Markdown。不得生成 observation_id、created_at、status 或执行结果。
-findings 每项只有 statement 和 sources，statement 只能解释真实执行结果，不能越过准入规则确认当前根因。
+findings 每项包含 statement 和 sources。说明口径时可引用口径条目，陈述查询数据时须引用相应实际结果。statement 不能越过准入规则确认当前根因。
 知识检索结果必须明确历史适用范围；其他工具结果按其协议解释，不强行描述成历史案例。
 sources 引用真实 execution_id、
 context_id、source(document_id/document_version/chunk_id)，quote 必须连续逐字出现在该 Context 中。

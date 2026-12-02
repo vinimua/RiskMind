@@ -1,6 +1,8 @@
 """可选 Langfuse 观测：仅发送允许的结构化属性，不发送业务正文或原始异常。"""
 import logging
 import os
+import json
+from time import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -10,6 +12,60 @@ logger = logging.getLogger(__name__)
 _client = None
 _client_lock = Lock()
 _current = ContextVar("risk_observation", default=None)
+_generation = ContextVar("risk_generation", default=None)
+_usage_capture = ContextVar("risk_usage_capture", default=None)
+_usage_lock = Lock()
+
+
+@contextmanager
+def capture_model_usage():
+    """验收收集本次链路的真实请求用量；异步任务及 to_thread 共享同一收集列表。"""
+    records = []
+    token = _usage_capture.set(records)
+    try:
+        yield records
+    finally:
+        _usage_capture.reset(token)
+
+
+def summarize_model_usage(records):
+    """按阶段及模型汇总已报告用量；缓存是输入的一部分，不再次加到 total。"""
+    groups = {}
+    for record in records:
+        key = (record["stage"], record["model"])
+        group = groups.setdefault(key, dict(stage=key[0], model=key[1], calls=0, failed_calls=0,
+            reported_tokens={name: 0 for name in ("input", "output", "total", "cache_read", "cache_creation")},
+            missing_usage={name: 0 for name in ("input", "output", "total", "cache_read", "cache_creation")}))
+        group["calls"] += 1
+        group["failed_calls"] += record["status"] != "returned"
+        for name in group["reported_tokens"]:
+            if name in record["usage"]:
+                group["reported_tokens"][name] += record["usage"][name]
+            else:
+                group["missing_usage"][name] += 1
+    return dict(calls=len(records), groups=list(groups.values()),
+        reported_total_tokens=sum(r["usage"].get("total", 0) for r in records),
+        calls_missing_total=sum("total" not in r["usage"] for r in records))
+
+
+def _record_model_usage(details, model, *, status="returned"):
+    stage = _generation.get()
+    record = dict(stage=stage["name"] if stage else "unscoped", model=model or (stage["model"] if stage else None),
+        timestamp=time(), usage=details, usage_available=bool(details), status=status)
+    if stage:
+        record.update(stage["task_scope"])
+        stage["recorded"] = True
+    with _usage_lock:
+        captured = _usage_capture.get()
+        if captured is not None:
+            captured.append(record)
+        path = os.getenv("RISK_MODEL_USAGE_PATH")
+        if path:
+            try:
+                with open(path, "a", encoding="utf-8") as output:
+                    output.write(json.dumps(record, ensure_ascii=False)+"\n")
+            except OSError:
+                logger.warning("Model usage output failed")
 
 
 def get_langfuse():
@@ -40,7 +96,7 @@ def _update(observation, **values):
 
 
 @contextmanager
-def observation(name, *, model=None, metadata=None):
+def observation(name, *, model=None, metadata=None, request=False):
     """SDK 进入/更新/退出失败不影响业务；原始业务异常绝不传给 SDK 上下文。"""
     manager = span = None
     try:
@@ -55,13 +111,21 @@ def observation(name, *, model=None, metadata=None):
         manager = None
         logger.warning("Langfuse observation creation failed; ignored")
     token = _current.set(span)
+    task_scope = {key: metadata[key] for key in ("agent_id", "plan_id", "task_id")
+                  if metadata and key in metadata}
+    generation_token = _generation.set(dict(name=name, model=model, recorded=False, task_scope=task_scope)) if model else None
     try:
         yield span
     except BaseException:
+        generation = _generation.get()
+        if request and model and generation is not None and not generation["recorded"]:
+            _record_model_usage({}, model, status="failed_usage_unknown")
         # 不包含异常文本、请求正文、模型响应或 traceback，防止导出凭证/个人信息。
         _update(span, level="ERROR", status_message="operation_failed")
         raise
     finally:
+        if generation_token is not None:
+            _generation.reset(generation_token)
         _current.reset(token)
         if manager is not None:
             try:
@@ -106,8 +170,12 @@ def record_usage(response):
             count = getattr(usage, source, None)
             if type(count) is int and count >= 0:
                 details[target] = count
+        cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None)
+        if type(cached) is int and cached >= 0:
+            details["cache_read"] = cached
         if details:
             _update(_current.get(), usage_details=details)
+        _record_model_usage(details, getattr(response, "model", None))
     except Exception:
         logger.warning("Langfuse usage recording failed; ignored")
 
@@ -118,8 +186,13 @@ def record_langchain_usage(message):
     details = {target: usage[source] for source, target in (
         ("input_tokens", "input"), ("output_tokens", "output"), ("total_tokens", "total")
     ) if type(usage.get(source)) is int and usage[source] >= 0}
+    for source, target in (("cache_read", "cache_read"), ("cache_creation", "cache_creation")):
+        count = (usage.get("input_token_details") or {}).get(source)
+        if type(count) is int and count >= 0:
+            details[target] = count
     if details:
         _update(_current.get(), usage_details=details)
+    _record_model_usage(details, message.response_metadata.get("model_name") or message.response_metadata.get("model"))
 
 
 def tag_chat_turn(conversation_id, turn_id, action, *, cached=False):

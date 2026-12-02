@@ -312,7 +312,8 @@ async def prepare_plan(invocation, *, sessions, agent, runtime):
                 if len(value.tasks) > material.get("remaining_task_budget", invocation.max_tasks):
                     raise ValueError("候选任务超过剩余预算")
                 candidate = PlanningCandidate(plan=value)
-                planning.validate(candidate, spec, source)
+                planning.validate(candidate, spec, source, task_concurrency=invocation.task_concurrency,
+                    token_budget=invocation.round_token_budget)
                 event = dict(kind="plan", value=value.model_dump(mode="json"))
             else:
                 calls = value.get("tool_calls", [])
@@ -493,7 +494,8 @@ async def _accept_candidate(invocation, *, sessions, runtime, spec, task_budget)
         fact = next((row for row in facts if row.status == "COMMITTED"), None)
         if fact is None:
             raise ledger.LedgerIntegrityError("正式接受必须关联可靠保存的候选计划")
-        proposed = planning.candidate(fact, spec, runtime.investigation.planning_input)
+        proposed = planning.candidate(fact, spec, runtime.investigation.planning_input,
+            task_concurrency=invocation.task_concurrency, token_budget=invocation.round_token_budget)
     from risk_platform.workflow.subagent_history import load_authorized_history
     for task in proposed.plan.tasks:
         if task.resume_from:
@@ -505,10 +507,14 @@ async def _accept_candidate(invocation, *, sessions, runtime, spec, task_budget)
         fact = next((row for row in facts if row.status == "COMMITTED"), None)
         if fact is None:
             raise ledger.LedgerIntegrityError("正式接受必须关联可靠保存的候选计划")
-        accepted = planning.candidate(fact, spec, runtime.investigation.planning_input)
+        accepted = planning.candidate(fact, spec, runtime.investigation.planning_input,
+            task_concurrency=invocation.task_concurrency, token_budget=invocation.round_token_budget)
         events = await read_planning_dialogue(session, invocation.identity.run_id)
         catalogue = {d["name"]: d for d in events[0]["agents"]}
         continuations = {d["agent_id"]: d for d in events[0]["resumable_agents"]}
+        required = {d["result_id"] for d in continuations.values() if "user_authorized_continuation" in d}
+        if not required.issubset({task.resume_from for task in accepted.plan.tasks}):
+            raise ledger.LedgerIntegrityError("重新授权的任务必须在本轮正式续接")
         for task in accepted.plan.tasks:
             expected = continuations.get(task.agent_id) if task.resume_from else None
             definition = expected["agent_definition"] if expected else catalogue.get(task.agent_name)
@@ -524,6 +530,15 @@ async def _accept_candidate(invocation, *, sessions, runtime, spec, task_budget)
                 raise ledger.LedgerIntegrityError("候选任务未保存其引用的正式方法正文")
         if len(accepted.plan.tasks) > task_budget:
             raise ledger.LedgerIntegrityError("下一轮计划超过累计任务预算")
+        import os
+        from risk_platform.workflow.persistence.contracts import SubagentBudget
+        threshold = os.environ.get("RISK_SUBAGENT_COMPACT_AT")
+        budget = SubagentBudget(
+            context_window=int(os.environ.get("RISK_SUBAGENT_CONTEXT_WINDOW", "32768")),
+            input_limit=int(os.environ.get("RISK_SUBAGENT_INPUT_LIMIT", "24000")),
+            compact_at=int(threshold) if threshold else None,
+        )
+        accepted = accepted.model_copy(update={"subagent_budget": budget})
         row = await ledger.accept_plan(session, accepted)
         session.add(PlanningAcceptanceRow(run_id=invocation.identity.run_id, attempt_id=fact.attempt_id,
             plan_id=accepted.plan_id, investigation_id=accepted.investigation_id,
@@ -590,9 +605,11 @@ async def current_round_call(state, root, *, sessions):
 # 同时让新的 Guard 对应当前的 run_id 和代次：
     parent_guard = root.execution.guard
     guard = RunGuard(parent_guard.connection, parent_guard.backend_pid, identity.run_id, generation,
-                     owner_id=parent_guard.owner_id, control=parent_guard.control)
+                     owner_id=parent_guard.owner_id, control=parent_guard.control,
+                     connection_lock=parent_guard.connection_lock, write_lock=parent_guard.write_lock)
     execution = RunExecutionContext(identity, root.execution.policy, guard,
-        root.execution.max_rounds, root.execution.max_tasks, root.execution.max_duration_seconds)
+        root.execution.max_rounds, root.execution.max_tasks, root.execution.max_duration_seconds,
+        root.execution.task_concurrency, root.execution.round_token_budget)
     return InvestigationInvocation(runtime=runtime, execution=execution)
 
 # 先确认当前轮次及其运行身份
@@ -605,11 +622,19 @@ async def round_material(session, invocation, runtime):
 # 以前查到了什么？做过哪些任务？还有多少任务额度？
 # 它不调用模型，也不决定下一轮任务。
     observations, tasks = [], []
+    from risk_platform.workflow.persistence.models import TaskControlRow
+    boundary = await session.scalar(select(RoundRow.round_number).join(TaskControlRow,
+        TaskControlRow.next_round_id == RoundRow.round_id).where(
+        TaskControlRow.investigation_id == runtime.investigation.investigation_id,
+        RoundRow.round_number <= runtime.round.round_number).order_by(RoundRow.round_number.desc()).limit(1))
+    used_tasks = 0
     links = list(await session.scalars(select(RoundProgressionRow).where(
-        RoundProgressionRow.investigation_id == runtime.investigation.investigation_id,
-        RoundProgressionRow.next_round_id.is_not(None)).order_by(RoundProgressionRow.created_at)))
+        RoundProgressionRow.investigation_id == runtime.investigation.investigation_id).order_by(RoundProgressionRow.created_at)))
     for row in links:
         link = ledger._read(row, RoundProgression)
+        prior_round = await session.get(RoundRow, link.source_round_id)
+        if prior_round.round_number >= runtime.round.round_number:
+            continue
         run = await session.get(InvestigationRunRow, link.source_run_id)
         identity = read_run_identity(run)
         past_runtime = replace(runtime, round=ledger._read(await session.get(RoundRow, identity.round_id), RoundRecord))
@@ -624,6 +649,8 @@ async def round_material(session, invocation, runtime):
             raise ledger.LedgerIntegrityError("Progression source observation is missing")
         observations.append(artifact.observation)
         plan = ledger._read(await session.get(AcceptedPlanRow, identity.plan_id), AcceptedPlan).plan
+        if prior_round.round_number >= (boundary or 1):
+            used_tasks += len(plan.tasks)
         #读取该轮 AcceptedPlan 和执行结果；而一轮里可能有多个任务，所以还需要内层循环：
         for task, result_id in zip(plan.tasks, operation.task_refs, strict=True):
             outcome = ledger.read_artifact(await session.get(ResultRow, result_id)).task_result
@@ -633,7 +660,7 @@ async def round_material(session, invocation, runtime):
                 agent_name=task.agent_name, status=outcome.status, findings=[f.model_dump(mode="json") for f in outcome.findings],
                 unresolved_questions=outcome.unresolved_questions, execution_refs=outcome.execution_refs))
     return dict(previous_observations=tuple(observations), previous_tasks=tuple(tasks),
-                remaining_task_budget=invocation.max_tasks - len(tasks)) if observations else {}
+                remaining_task_budget=invocation.max_tasks - used_tasks) if observations else {}
 # 算法上是：遍历历史轮次，再遍历每轮任务，组装模型输入摘要。 查询量也会随历史轮次和任务数增加，因为循环中有逐项数据库读取。
 
 async def advance_round(state, call, root, *, sessions):
@@ -670,7 +697,7 @@ async def advance_round(state, call, root, *, sessions):
         else:
             material = await round_material(session, call.execution, call.runtime)
             current_plan = InvestigationPlan.model_validate(to_checkpoint_data(state["investigation_plan"]))
-            spent = len(material.get("previous_tasks", ())) + len(current_plan.tasks)
+            remaining_tasks = material.get("remaining_task_budget", call.execution.max_tasks) - len(current_plan.tasks)
             number = call.runtime.round.round_number - root.runtime.round.round_number + 1
             reason = None
             if observation.status != "SUCCEEDED":
@@ -681,7 +708,7 @@ async def advance_round(state, call, root, *, sessions):
                 reason = "没有剩余待调查问题；不代表已确认根因"
             elif number >= call.execution.max_rounds:
                 reason = "调查轮次预算已耗尽；不代表根因已确认"
-            elif spent >= call.execution.max_tasks:
+            elif remaining_tasks <= 0:
                 reason = "累计任务预算已耗尽；不代表根因已确认"
             origin = await session.get(InvestigationRunRow, root.execution.identity.run_id)
             if reason is None and (datetime.now(timezone.utc) - origin.created_at).total_seconds() >= call.execution.max_duration_seconds:

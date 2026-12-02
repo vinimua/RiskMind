@@ -31,16 +31,39 @@ def summary_message(context):
     return HumanMessage(content="较早交互的有损摘要；不是证据正文，引用前需补读：\n" + context["summary"])
 
 
-def visible_sources(messages):
-    """引用范围从实际发送的结果项产生，不从摘要继承。"""
-    shown = {}
+def number_sources(messages, aliases):
+    """按首次出现顺序追加编号；重放已保存工具回复可重建相同编号。"""
+    for index, message in enumerate(messages):
+        if not isinstance(message, ToolMessage):
+            continue
+        body = json.loads(message.content)
+        items = body.get("items", [])
+        if "execution_id" not in body or all("source_id" in item for item in items):
+            continue
+        for item in items:
+            key = (body["execution_id"], item["reference_id"])
+            item["source_id"] = aliases.setdefault(key, f"S{len(aliases) + 1}")
+        messages[index] = message.model_copy(update={"content": json.dumps(body, ensure_ascii=False)})
+
+
+def source_references(messages):
+    """只解析实际发送的完整结果项，已移出的编号不进入映射。"""
+    references = {}
     for message in messages:
         if not isinstance(message, ToolMessage):
             continue
-        value = json.loads(message.content)
-        if "execution_id" in value and not value.get("body_omitted"):
-            shown.setdefault(value["execution_id"], set()).update(i["reference_id"] for i in value.get("items", []))
-    return shown
+        body = json.loads(message.content)
+        for item in body.get("items", []):
+            number = item.get("source_id")
+            if not number:
+                continue
+            if item.get("sources"):
+                # 使用一个实际来源及其已展示原文，沿用知识工具的回查协议。
+                references[number] = dict(execution_id=body["execution_id"], context_id=item["reference_id"],
+                                          source=item["sources"][0], quote=item["content"])
+            else:
+                references[number] = dict(execution_id=body["execution_id"], reference={"reference_id": item["reference_id"]})
+    return references
 
 
 def project_context(messages, tools, limit):
@@ -99,21 +122,23 @@ def apply_context(messages, context):
     return [summary_message(context), *messages[end+1:]]
 
 
-async def summarize_context(model, prefix, tail, boundary, *, remaining_tokens, output_tokens, timeout_seconds):
+async def summarize_context(model, prefix, tail, boundary, *, model_name, remaining_tokens, output_tokens,
+                            timeout_seconds, usage_scope=None, input_limit=24000):
     """复用聊天摘要协议，返回可提交的边界及实际消耗；不修改正式上下文。"""
     import asyncio
     import time
     from risk_platform.conversations.contracts import ConversationSummaryDraft
     from risk_platform.core.token_budget import estimate_tokens
-    from risk_platform.core.observability import record_langchain_usage
+    from risk_platform.core.observability import observation, record_langchain_usage
     request = summary_request(prefix)
     cost = request_tokens(request)
-    if cost > min(24000, 32768-output_tokens-1024, remaining_tokens-output_tokens) or timeout_seconds <= 0:
+    if cost > min(input_limit, remaining_tokens-output_tokens) or timeout_seconds <= 0:
         return dict(kind="failed", tokens=0, elapsed=0, reason="COMPACTION_BUDGET_EXHAUSTED")
     start = time.monotonic()
     async with asyncio.timeout(timeout_seconds):
-        response = await model.ainvoke(request, response_format={"type":"json_object"}, max_tokens=output_tokens)
-    record_langchain_usage(response)
+        with observation("subagent-compaction", model=model_name, request=True, metadata=usage_scope):
+            response = await model.ainvoke(request, response_format={"type":"json_object"}, max_tokens=output_tokens)
+            record_langchain_usage(response)
     used = response.usage_metadata["total_tokens"] if response.usage_metadata else cost+estimate_tokens(str(response.content))
     duration = time.monotonic()-start
     try:

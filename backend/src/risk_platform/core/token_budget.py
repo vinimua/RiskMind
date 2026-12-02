@@ -44,7 +44,8 @@ def request_tokens(messages, tools=()) -> int:
     ], "tools": list(tools)}, ensure_ascii=False))
 
 
-def project_read_messages(messages, *, max_tokens, source_fields, tools=(), keep_recent=1):
+def project_read_messages(messages, *, max_tokens, source_fields, tools=(), keep_recent=1,
+                          body_fields=("content", "items", "turns"), omitted_call_ids=()):
     """只移出已完成的旧只读正文，保留请求配对与真实定位；不改持久原文。"""
     projected = list(messages)
     reads = []
@@ -63,7 +64,7 @@ def project_read_messages(messages, *, max_tokens, source_fields, tools=(), keep
             value = json.loads(content)
         except (ValueError, TypeError):
             continue
-        if not isinstance(value, dict) or not any(k in value for k in ("content", "items", "turns")):
+        if not isinstance(value, dict) or not any(k in value for k in body_fields):
             continue
         # 只有存在实际读取工具的来源可移出；任意业务工具输出不能凭字段相似被删除。
         call_id = message.get("tool_call_id") if isinstance(message, dict) else message.tool_call_id
@@ -71,15 +72,15 @@ def project_read_messages(messages, *, max_tokens, source_fields, tools=(), keep
         fields = source_fields.get(name)
         if not fields or not all(k in value for k in fields):
             continue
-        reference = {k: v for k, v in value.items() if k not in {"content", "items", "turns"}}
-        reads.append((index, reference, group))
-    groups = list(dict.fromkeys(group for _, _, group in reads))
+        reference = {k: v for k, v in value.items() if k not in body_fields}
+        reads.append((index, reference, group, call_id))
+    groups = list(dict.fromkeys(group for _, _, group, _ in reads))
     protected = set(groups[-keep_recent:]) if keep_recent else set()
-    for index, reference, group in reads:
+    for index, reference, group, call_id in reads:
         if group in protected:
             continue
-        if request_tokens(projected, tools) <= max_tokens:
-            break
+        if call_id not in omitted_call_ids and request_tokens(projected, tools) <= max_tokens:
+            continue
         content = json.dumps(reference | dict(body_omitted=True,
             recovery="如需原文，使用原读取工具及参数补读；此处不代表资料为空"), ensure_ascii=False)
         old = projected[index]

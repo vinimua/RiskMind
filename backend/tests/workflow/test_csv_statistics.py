@@ -1,4 +1,5 @@
 """CSV 统计的计算、授权、注册、引用和持久化验收；不调用真实模型。"""
+from agent_test_support import knowledge_definition
 from pathlib import Path
 import asyncio
 import hashlib
@@ -50,7 +51,7 @@ def runtime(dataset):
 
 def task():
     return InvestigationTask(task_id="T", objective="统计 train 九月坏标签占比",
-        expected_result="取得分子分母和比例", capability="COMPUTATION")
+        expected_result="取得分子分母和比例", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("csv_sample_statistics",)}))
 
 
 @pytest.mark.parametrize("statistic,field,numerator,value", [
@@ -144,6 +145,10 @@ class Agent:
 
     def __init__(self):
         self.calls = []
+        from agent_test_support import SingleToolModel, knowledge_definition
+        self.tool_model = SingleToolModel("csv_sample_statistics", request(), self.calls)
+        d = knowledge_definition().model_copy(update={"tools": ("csv_sample_statistics",)})
+        self.definitions = {"knowledge": d}
 
     def initial_plan(self, planning_input, **kwargs):
         self.calls.append("plan")
@@ -164,12 +169,18 @@ class Agent:
             unresolved_questions=[], action="STOP", stop_reason="统计问题已回答")
 
 
-def test_registered_tool_through_business_nodes(dataset):
+def test_registered_tool_result_is_validated_by_observation(dataset):
     agent = Agent()
     async def scenario():
         state = dict(planning_input=source(), investigation_plan=agent.initial_plan(source()))
-        state.update(await nodes.task_execution(state, investigation_agent=agent, runtime_context=runtime(dataset),
-                                               query_phase=run_phase, tool_phase=run_phase))
+        from risk_platform.execution.agent_contracts import AgentResult
+        result = await tools.CSV_SAMPLE_STATISTICS.tool.ainvoke(request().model_dump(mode="json"),
+            config={"configurable":{"runtime": runtime(dataset), "task": task()}})
+        state["task_execution_results"] = [result]
+        from risk_platform.workflow.contracts import TaskStatus
+        state["investigation_plan"].tasks[0].status = TaskStatus.COMPLETED
+        state["agent_results"] = [AgentResult(task_id=result.task_id, agent_name="knowledge", status="COMPLETED",
+            findings=(), unresolved_questions=(), stop_reason="完成", execution_refs=(result.execution_id,), model_calls=1, tool_calls=1, tokens_used=0)]
         state.update(await nodes.observation(state, investigation_agent=agent, runtime_context=runtime(dataset),
                                              observation_phase=run_phase))
         assert state["observation"].status == "SUCCEEDED"
@@ -231,7 +242,7 @@ def test_csv_persists_and_recovers_without_rescan(database, dataset, monkeypatch
             assert output["task_execution_results"][0].payload["value"] == .5
             assert agent.calls == before + (["observe"] if interrupt else [])
             async with sessions() as session:
-                assert len(list(await session.scalars(select(ResultRow)))) == 3
+                assert len(list(await session.scalars(select(ResultRow)))) == 5
             if not interrupt:
                 assert output == first
     asyncio.run(scenario())

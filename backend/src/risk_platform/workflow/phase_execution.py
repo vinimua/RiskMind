@@ -9,6 +9,7 @@ from risk_platform.memory.repository import capture_observation
 from risk_platform.execution.tools import tool_definition
 from uuid import uuid4
 from pydantic import BaseModel
+from openai import APITimeoutError
 from sqlalchemy import select
 from risk_platform.workflow import access
 from risk_platform.workflow.persistence import repository as ledger
@@ -36,17 +37,20 @@ async def model_phase(produce, *, sessions, call, task, step_id, model_name, pro
 
     from langchain_core.messages import AIMessage
     response = None
+    failure = None
     try:
         artifact = await _phase(sessions, call.execution, value, generate, runtime=call.runtime)
         response = AIMessage.model_validate(artifact.message)
     except ContextBudgetExceeded:
-        pass
+        failure = "CONTEXT_BUDGET_EXHAUSTED"
+    except (TimeoutError, APITimeoutError):
+        failure = "AGENT_REQUEST_TIMEOUT"
     context = None
     linked = response.response_metadata.get("agent_context_step") if response is not None else context_step_id
     if linked is not None:
         if linked != context_step_id:
             raise ledger.LedgerIntegrityError("模型响应关联了其他上下文步骤")
-        # 成功和已知超限均从同一正式上下文产物取得边界及用量。
+        # 成功、超限和超时都读取已提交摘要；后续请求失败不抹掉摘要消耗。
         async with sessions() as session:
             await authorize_run(session, call.runtime)
             await call.execution.guard.check(session)
@@ -63,7 +67,7 @@ async def model_phase(produce, *, sessions, call, task, step_id, model_name, pro
                 context = ledger.read_artifact(row).context
             elif response is not None:
                 raise ledger.LedgerIntegrityError("模型响应关联的上下文产物缺失")
-    return response, context
+    return response, context, failure
 
 
 async def context_phase(produce, *, sessions, call, task, step_id, model_name, prompt_digest, execution_refs=()):
@@ -87,10 +91,21 @@ async def task_result_phase(outcome, *, sessions, call, task, step_id, model_nam
         plan_id=identity.plan_id, task_id=task.task_id, step_id=step_id,
         operation_type=OperationType.AGENT_RESULT, model_name=model_name,
         prompt_version=prompt_digest, execution_refs=tuple(execution_refs))
-    await execution.guard.before_step()
     async with sessions.begin() as session:
         await authorize_run(session, runtime)
         await execution.guard.check(session)
+        from risk_platform.workflow.task_control import control_id
+        from risk_platform.workflow.persistence.models import TaskControlRow
+        await ledger._lock(session, f"task-control:{identity.plan_id}:{task.task_id}")
+        cancelled = await session.get(TaskControlRow, control_id(identity.plan_id, task.task_id, "CANCEL")) is not None
+        if cancelled:
+            outcome = outcome.model_copy(update={"status": "CANCELLED", "stop_reason": "USER_CANCELLED"})
+        stored = await session.get(OperationRow, operation_key(value))
+        if stored is not None and cancelled:
+            previous = ledger.read_operation(stored)
+            if previous.execution_refs != value.execution_refs:
+                raise ledger.LedgerConflictError("任务终态引用变化")
+            value = previous
         history = await access.read_operation_history(session, value, context=runtime)
         key = (await ledger.register_operation(session, value, created_by=runtime.actor_id)).operation_key
         selected = await _selection(session, execution, value, history)
@@ -172,6 +187,8 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
             return await _selection(session, invocation, historical, history, require=True)
         # 尚未固定结果的同一操作必须保持输入一致，禁止在未知尝试后静默切换协议。
         history = await access.read_operation_history(session, value, context=runtime)
+        if any(fact.resolution_code == "AGENT_REQUEST_TIMEOUT" for fact in history or ()):
+            raise TimeoutError("已保存的模型请求超时，继续结算任务而非重复请求")
         if any(fact.resolution_code == "CONTEXT_BUDGET_EXHAUSTED" for fact in history or ()):
             raise ContextBudgetExceeded("已保存的模型输入超限，停止重复调用")
         key = (await ledger.register_operation(session, value, created_by=runtime.actor_id)).operation_key
@@ -192,11 +209,17 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
                 await ledger.settle_attempt(session, fact.attempt_id, "UNCERTAIN", code="PREVIOUS_RUN_INTERRUPTED")
         # 结算不确定必须先可靠提交，即使默认策略阻止继续也保留真实历史。
     # 事务 2：按显式策略决定能否重试，并在调用外部服务前提交新的 STARTED。
+    await invocation.guard.before_step()
     async with sessions.begin() as session:
         await authorize_run(session, runtime)
         await invocation.guard.check(session)
         # 使用本事务重新读取的历史，包含事务 1 刚提交的 UNCERTAIN。
         history = await access.read_operation_history(session, value, context=runtime)
+        if value.task_id is not None:
+            from risk_platform.workflow.task_control import require_active
+            # 不确定写操作仍须进入核实；执行器会阻止取消后的重新写入。
+            if not (recover is not None and history):
+                await require_active(session, value.plan_id, value.task_id)
         if any(fact.status == "UNCERTAIN" for fact in history or ()) and not invocation.policy.retry_uncertain and recover is None:
             raise RecoveryBlockedError("存在不确定尝试，当前策略不允许再次调用外部服务")
         if any(fact.status == "FAILED" for fact in history or ()) and not invocation.policy.retry_failed_attempts:
@@ -216,6 +239,15 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
     # 若这里抛错或进程退出，保留 STARTED，后续恢复再判断是否结算 UNCERTAIN。
     try:
         artifact = await (recover() if recover is not None and history else produce())
+    except (TimeoutError, APITimeoutError):
+        if value.operation_type not in (OperationType.AGENT_MODEL, OperationType.AGENT_CONTEXT):
+            raise
+        # 模型与摘要没有业务写入副作用；超时只终止当前任务，恢复时复用失败事实。
+        async with sessions.begin() as session:
+            await authorize_run(session, runtime)
+            await invocation.guard.check(session)
+            await ledger.settle_attempt(session, attempt_id, "FAILED", code="AGENT_REQUEST_TIMEOUT")
+        raise
     except ContextBudgetExceeded:
         if value.operation_type not in (OperationType.AGENT_MODEL, OperationType.AGENT_CONTEXT):
             raise
@@ -276,7 +308,9 @@ async def tool_phase(produce, *, sessions, call, task_id, step_id, candidate, to
         async def execute_controlled():
             nonlocal produced
             produced = True
-            return AgentArtifact(execution=await execute_approved(sessions, call, action, definition, produce))
+            async with execution.guard.write_lock:
+                await execution.guard.before_step()
+                return AgentArtifact(execution=await execute_approved(sessions, call, action, definition, produce))
         artifact = await _phase(sessions, execution, value, execute_controlled, runtime=runtime,
             recover=execute_controlled, action_id=action.action_id)
     else:

@@ -97,7 +97,7 @@ class AcceptedPlanRow(PayloadRow, Base):
         ForeignKeyConstraint(["investigation_id", "round_id"], ["investigation_rounds.investigation_id", "investigation_rounds.round_id"]),
         UniqueConstraint("plan_id", "investigation_id", "round_id", name="uq_ledger_plan_identity"),
         UniqueConstraint("round_id", "plan_version", name="uq_ledger_plan_version"),
-        CheckConstraint("schema_version IN (1,2,3,4) AND plan_version > 0", name="ck_ledger_plan"),
+        CheckConstraint("schema_version IN (1,2,3,4,5) AND plan_version > 0", name="ck_ledger_plan"),
     )
 
 
@@ -117,6 +117,27 @@ class PlanTaskRow(Base):
         UniqueConstraint("resume_from", name="uq_task_resume"),
         Index("ix_task_agent", "agent_id"),
         CheckConstraint("ordinal >= 0", name="ck_ledger_task_ordinal"),
+    )
+
+
+class TaskControlRow(PayloadRow, Base):
+    """只追加的取消与重新授权事实，执行状态仍由阶段账本产生。"""
+    __tablename__ = "investigation_task_controls"
+    control_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    investigation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    plan_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    result_id: Mapped[str | None] = mapped_column(String(128))
+    next_round_id: Mapped[str | None] = mapped_column(String(128))
+    __table_args__ = (
+        ForeignKeyConstraint(["plan_id", "task_id"], ["investigation_plan_tasks.plan_id", "investigation_plan_tasks.task_id"]),
+        ForeignKeyConstraint(["result_id"], ["investigation_results.result_id"]),
+        ForeignKeyConstraint(["investigation_id", "next_round_id"], ["investigation_rounds.investigation_id", "investigation_rounds.round_id"]),
+        UniqueConstraint("plan_id", "task_id", "kind", name="uq_task_control_kind"),
+        UniqueConstraint("result_id", name="uq_task_continue_result"),
+        CheckConstraint("schema_version = 1 AND kind IN ('CANCEL','CONTINUE')", name="ck_task_control"),
     )
 
 

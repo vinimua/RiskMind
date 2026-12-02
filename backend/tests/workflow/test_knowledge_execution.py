@@ -1,4 +1,5 @@
 """Stage 7A 的执行边界；不启动 LangGraph，不调用真实模型或数据库。"""
+from agent_test_support import knowledge_definition
 
 import asyncio
 from datetime import datetime, timezone, timedelta
@@ -22,7 +23,7 @@ from risk_platform.workflow.contracts import CapabilityType, InvestigationTask
 
 def task():
     return InvestigationTask(task_id="task-1", objective="查找历史经验", expected_result="带来源的知识",
-                             capability=CapabilityType.KNOWLEDGE_RETRIEVAL)
+                             agent_name="knowledge", agent_definition=knowledge_definition())
 
 
 def context(**changes):
@@ -131,10 +132,12 @@ def test_deadline_and_cancellation(monkeypatch):
         run()
 
 
-def test_wrong_capability_rejected():
-    wrong = task().model_copy(update={"capability": CapabilityType.COMPUTATION})
-    result = asyncio.run(knowledge.execute_knowledge_search(wrong, {"query": "q"}, context=context(), authorize=lambda *_: True))
-    assert result.status == "REJECTED" and result.error.code == "UNSUPPORTED_CAPABILITY"
+def test_tool_result_cannot_claim_another_capability():
+    with pytest.raises(ValidationError):
+        from risk_platform.execution.contracts import ExecutionError
+        TaskExecutionResult(execution_id="E", task_id="T", tool_name="knowledge_search", result_version="1",
+            capability="UNKNOWN", status="FAILED", started_at=datetime.now(timezone.utc),
+            completed_at=datetime.now(timezone.utc), error=ExecutionError(category="DEPENDENCY", code="FAILED", message="失败", retryable=False))
 
 
 def test_payload_and_result_invariants():

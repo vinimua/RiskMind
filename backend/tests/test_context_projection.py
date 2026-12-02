@@ -126,9 +126,9 @@ def test_after_read_budget_rebuilds_old_history_before_next_model_call(monkeypat
     model = SequenceModel([tool_response("read_memory", {"note_id":"N"}), answer()])
     reserves=[]
     async def read(_): return NOTE
-    async def fit(reserve):
+    async def fit(messages, tools, *, reserve):
         reserves.append(reserve)
-        return inputs.entry_request("解释",history=[],summary="旧问题已概括",memory_index=INDEX)[0]
+        return [*inputs.entry_request("解释",history=[],summary="旧问题已概括",memory_index=INDEX)[0], *messages[2:]]
     asyncio.run(ChatAgent("test",tool_model=model).decide("解释",
-        history=[dict(role="user",content="old "*1200)],memory_index=INDEX,read_memory=read,fit_history=fit))
+        history=[dict(role="user",content="old "*1200)],memory_index=INDEX,read_memory=read,fit_context=fit))
     assert reserves and len(model.calls)==2

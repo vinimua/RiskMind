@@ -133,7 +133,7 @@ async def validate_checkpoint(values, invocation, *, sessions, runtime):
             committed = await selected(OperationType.AGENT_RESULT, task_id=task.task_id)
             if committed.task_result != outcome:
                 raise ledger.LedgerIntegrityError("检查点任务结果与账本不一致")
-            task.status = {"COMPLETED": TaskStatus.COMPLETED, "PARTIAL": TaskStatus.PARTIAL, "FAILED": TaskStatus.FAILED}[outcome.status]
+            task.status = TaskStatus(outcome.status)
             operation = ledger.read_operation(await session.get(OperationRow,
                 operation_identity_key(identity.investigation_id, identity.round_id, identity.plan_id,
                     task.task_id, OperationType.AGENT_RESULT, step_id="result")))

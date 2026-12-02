@@ -1,10 +1,10 @@
 """8B：共享图按次隔离身份，模型调用前确定性校验案件/范围/授权。"""
+from agent_test_support import knowledge_definition
 
 import asyncio
 from workflow_test_helpers import tool_call
 
 import pytest
-from workflow_test_helpers import run_business_nodes
 
 from risk_platform.workflow.invocation import InvestigationInvocation
 from risk_platform.workflow.knowledge_tool import KnowledgeSearchTool
@@ -65,44 +65,6 @@ def test_unscoped_case_requires_explicit_application_choice():
     check_runtime(make_runtime(planning(None), allow_unscoped=True), InvestigationAction.READ)
 
 
-@pytest.mark.parametrize("concurrent", [False, True])
-def test_business_nodes_handle_two_actors_without_identity_or_scope_leak(monkeypatch, concurrent):
-    from risk_platform.execution import knowledge
-    observed = []
-    class Agent:
-        def initial_plan(self, source):
-            model = source.user_query.model_id
-            return InvestigationPlan(goal="查历史", tasks=[InvestigationTask(task_id=f"T-{model}", objective=model,
-                capability="KNOWLEDGE_RETRIEVAL", expected_result="线索")])
-        def formulate_tool_call(self, task, source, **_):
-            assert task.objective == source.user_query.model_id
-            return tool_call({"query": f"模型{task.objective}的历史案例", "top_k": 1})
-    async def retrieve(request, **options):
-        await asyncio.sleep(0)
-        return DenseChildRetrievalResult(snapshot=RetrievalRouteSnapshot(index_profile=options["index_profile"],
-            collection="physical-" + request.filters.model_id, route_version=1), hits=())
-    async def resolve(result, **_):
-        return ContextResolutionResult(snapshot=result.snapshot, contexts=())
-    monkeypatch.setattr(knowledge, "retrieve_dense_children", retrieve)
-    monkeypatch.setattr(knowledge, "resolve_knowledge_contexts", resolve)
-    agent = Agent()
-    def auth(actor, action, execution):
-        observed.append((actor, execution.scope.model_id))
-        return True
-    async def call(actor, model):
-        source = planning(model)
-        return await run_business_nodes(agent, source, make_runtime(source, actor=actor,
-            investigation_id="I-"+actor, round_id="R-"+actor, authorize_knowledge=auth))
-    async def run():
-        return await asyncio.gather(call("A", "M1"), call("B", "M2")) if concurrent else [await call("A", "M1"), await call("B", "M2")]
-    results = asyncio.run(run())
-    assert sorted(observed) == [("A", "M1"), ("B", "M2")]
-    for model, result in zip(("M1", "M2"), results, strict=True):
-        assert result["task_execution_results"][0].payload.request.filters.model_id == model
-        assert result["investigation_status"] == "OPEN" and result["round_complete"] is True
-        assert "execution_context" not in result and "actor_id" not in result
-
-
 @pytest.mark.parametrize("bad", ["missing", "scope", "source", "read-only"])
 def test_invalid_runtime_never_calls_planning_or_query_model(bad):
     class Agent:
@@ -119,19 +81,14 @@ def test_invalid_runtime_never_calls_planning_or_query_model(bad):
     else:
         context = make_runtime(source, authorize_resource=lambda _, action, __: action == "investigation:read")
     with pytest.raises(InvestigationAccessError):
-        asyncio.run(run_business_nodes(Agent(), source, context))
+        check_runtime(context, InvestigationAction.CONTINUE, source)
 
 
-def test_revocation_after_planning_stops_before_query_formulation():
+def test_revoked_permission_blocks_next_step():
     permission = {"allowed": True}
-    class Agent:
-        def initial_plan(self, _):
-            permission["allowed"] = False
-            return InvestigationPlan(goal="查历史", tasks=[InvestigationTask(task_id="T", objective="查历史",
-                capability="KNOWLEDGE_RETRIEVAL", expected_result="线索")])
-        def formulate_tool_call(self, *_args, **_kwargs):
-            pytest.fail("权限撤销后不能生成 Query")
     source = planning()
-    context = make_runtime(source, authorize_resource=lambda *_: permission["allowed"])
+    runtime = make_runtime(source, authorize_resource=lambda *_: permission["allowed"])
+    check_runtime(runtime, InvestigationAction.CONTINUE, source)
+    permission["allowed"] = False
     with pytest.raises(InvestigationAccessError):
-        asyncio.run(run_business_nodes(Agent(), source, context))
+        check_runtime(runtime, InvestigationAction.CONTINUE, source)

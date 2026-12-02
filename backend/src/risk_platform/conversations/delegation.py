@@ -4,7 +4,7 @@ import logging
 from contextlib import suppress
 from datetime import datetime, timedelta
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func, select, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, Index, func, select, text
 from sqlalchemy.orm import Mapped, mapped_column
 from pydantic import BaseModel, ConfigDict
 from typing import Literal
@@ -21,7 +21,10 @@ logger = logging.getLogger(__name__)
 class DelegationRow(Base):
     __tablename__ = "chat_delegations"
     delegation_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    turn_id: Mapped[str] = mapped_column(ForeignKey("chat_entry_decisions.turn_id"), unique=True)
+    turn_id: Mapped[str] = mapped_column(ForeignKey("chat_entry_decisions.turn_id"))
+    continuation_id: Mapped[str | None] = mapped_column(ForeignKey("investigation_task_controls.control_id"), unique=True)
+    __table_args__ = (Index("uq_original_delegation_turn", "turn_id", unique=True,
+        postgresql_where=text("continuation_id IS NULL")),)
     phase: Mapped[str] = mapped_column(String(32), default="RUN", nullable=False)
     generation: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -119,14 +122,24 @@ async def association(session, row):
     saved = read_decision(decision, turn)
     if saved.name != "start_investigation" or decision.confirmed is not True or decision.status != "SUCCEEDED":
         raise chat.ChatConflictError("委派必须关联已接受的调查请求")
-    return turn.actor_id, turn.conversation_id, decision.investigation_id, turn.user_text
+    question = turn.user_text
+    if row.continuation_id:
+        from risk_platform.workflow.persistence.models import TaskControlRow
+        from risk_platform.workflow.persistence import repository as ledger
+        from risk_platform.workflow.task_control import TaskDecision
+        grant = ledger._read(await session.get(TaskControlRow, row.continuation_id), TaskDecision)
+        if grant.kind != "CONTINUE" or grant.investigation_id != decision.investigation_id or grant.actor_id != turn.actor_id:
+            raise chat.ChatConflictError("继续委派的授权与原案件不一致")
+        question = grant.reason
+    return turn.actor_id, turn.conversation_id, decision.investigation_id, question
 
 
 async def request_resume(session, case_id):
     """批准事实与唤醒可在同一事务提交；也供显式恢复入口复用。"""
     row = await session.scalar(select(DelegationRow).join(EntryDecisionRow,
         EntryDecisionRow.turn_id == DelegationRow.turn_id).where(
-        EntryDecisionRow.investigation_id == case_id).with_for_update())
+        EntryDecisionRow.investigation_id == case_id,
+        DelegationRow.phase.in_(("RUN", "WAITING_APPROVAL", "WAITING_VERIFICATION", "FAILED"))).with_for_update())
     if row is not None:
         if row.phase == "RUN":
             row.resume_requested = True

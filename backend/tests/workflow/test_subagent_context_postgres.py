@@ -137,6 +137,40 @@ def test_repeated_overflow_and_interrupted_partial_commit_preserve_summary_usage
     asyncio.run(scenario())
 
 
+def test_timeout_after_committed_overflow_summary_preserves_usage_on_recovery(database, monkeypatch):
+    from risk_platform.workflow import phase_execution
+    class RetryTimeout(OverflowModel):
+        async def ainvoke(self, messages, **options):
+            if not options.get("response_format") and any("有损摘要" in str(m.content) for m in messages):
+                raise TimeoutError("补救请求超时")
+            return await super().ainvoke(messages, **options)
+    agent = Planner()
+    agent.tool_model = RetryTimeout()
+    retrieval(monkeypatch, agent)
+    saved = phase_execution.task_result_phase
+    lost = False
+    async def interrupt_result(outcome, **kwargs):
+        nonlocal lost
+        assert outcome.status == "PARTIAL" and outcome.stop_reason == "AGENT_REQUEST_TIMEOUT"
+        assert outcome.tokens_used == 420
+        if not lost:
+            lost = True
+            raise ProcessLost()
+        return await saved(outcome, **kwargs)
+    monkeypatch.setattr(phase_execution, "task_result_phase", interrupt_result)
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            runtime, metrics = await seed(sessions)
+            invocation = InvestigationInvocation(runtime=runtime)
+            with pytest.raises(ProcessLost):
+                await runner.ainvoke(context=invocation)
+            output = await runner.ainvoke(context=invocation)
+            assert output["round_complete"] and agent.tool_model.summaries == 2
+            assert metrics.queries == 1
+    import asyncio
+    asyncio.run(scenario())
+
+
 def test_read_saved_results_never_reexecutes_business_tool(database, monkeypatch):
     agent = Planner()
     agent.tool_model = ReadModel()
@@ -205,7 +239,7 @@ def test_read_page_respects_single_request_window_with_large_total_budget(databa
         return value
     monkeypatch.setattr(observation, "result_page", page)
     async def scenario():
-        async with resources(database, agent, setup=True) as (sessions, _, runner):
+        async with resources(database, agent, setup=True, round_token_budget=200000) as (sessions, _, runner):
             runtime, _ = await seed(sessions)
             await runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
             assert len(pages) == 2

@@ -50,12 +50,13 @@ class KnowledgeModel:
         return AIMessage(content="", tool_calls=[dict(id="read", name="knowledge_search", args={"query":"Query task", "top_k":1})], response_metadata={"finish_reason":"tool_calls"})
 
 @asynccontextmanager
-async def resources(url, agent, *, setup=False):
+async def resources(url, agent, *, setup=False, task_concurrency=2, round_token_budget=100000):
     engine = create_async_engine(url)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with postgres_checkpointer(url, setup=setup) as saver:
-            runner = runner_module.InvestigationRunner(agent, session_factory=sessions, checkpointer=saver)
+            runner = runner_module.InvestigationRunner(agent, session_factory=sessions, checkpointer=saver,
+                task_concurrency=task_concurrency, round_token_budget=round_token_budget)
             yield sessions, saver, runner
     finally:
         await engine.dispose()
@@ -96,4 +97,3 @@ def retrieval(monkeypatch, agent):
     monkeypatch.setattr(knowledge, "retrieve_dense_children", search)
     monkeypatch.setattr(knowledge, "resolve_knowledge_contexts", resolve)
     return route
-

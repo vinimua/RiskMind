@@ -1,0 +1,331 @@
+{
+  "kind": "LIVE_MODEL_TEST_MCP",
+  "checks": {
+    "confirmed": true,
+    "task_statuses": [
+      "FAILED"
+    ],
+    "task_stop_reasons": [
+      "UNSEEN_RESULT_REFERENCE"
+    ],
+    "tool_error_codes": [],
+    "observation_statuses": [
+      "INCONCLUSIVE"
+    ],
+    "report_saved": true,
+    "mcp_metric_queries": 1,
+    "replay_added_model_calls": 0,
+    "followup_answered": true,
+    "delivery_chain_passed": true,
+    "investigation_completed": false,
+    "status": "FAILED",
+    "failure_type": "ExceptionGroup"
+  },
+  "response_shapes": [
+    {
+      "finish_reason": "tool_calls",
+      "tool_names": [
+        "start_investigation"
+      ],
+      "has_content": false,
+      "json_keys": null
+    },
+    {
+      "finish_reason": "stop",
+      "tool_names": [],
+      "has_content": true,
+      "json_keys": [
+        "answer"
+      ]
+    },
+    {
+      "finish_reason": "tool_calls",
+      "tool_names": [
+        "read_investigation_result"
+      ],
+      "has_content": false,
+      "json_keys": null
+    },
+    {
+      "finish_reason": "tool_calls",
+      "tool_names": [
+        "read_investigation_result"
+      ],
+      "has_content": false,
+      "json_keys": null
+    },
+    {
+      "finish_reason": "stop",
+      "tool_names": [],
+      "has_content": true,
+      "json_keys": [
+        "answer",
+        "memory_candidate"
+      ]
+    }
+  ],
+  "summary": {
+    "calls": 11,
+    "groups": [
+      {
+        "stage": "entry-decision",
+        "model": "deepseek-flash",
+        "calls": 4,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 9998,
+          "output": 2129,
+          "total": 12127,
+          "cache_read": 8192,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 4
+        }
+      },
+      {
+        "stage": "investigation-planning",
+        "model": "deepseek-flash",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 1652,
+          "output": 853,
+          "total": 2505,
+          "cache_read": 1408,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 1
+        }
+      },
+      {
+        "stage": "subagent-model",
+        "model": "deepseek-flash",
+        "calls": 4,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 9005,
+          "output": 1107,
+          "total": 10112,
+          "cache_read": 4736,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 4
+        }
+      },
+      {
+        "stage": "knowledge-observation",
+        "model": "deepseek-flash",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 2386,
+          "output": 4096,
+          "total": 6482,
+          "cache_read": 512,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 1
+        }
+      },
+      {
+        "stage": "delegation-report",
+        "model": "deepseek-flash",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 992,
+          "output": 1983,
+          "total": 2975,
+          "cache_read": 128,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 1
+        }
+      }
+    ],
+    "reported_total_tokens": 34201,
+    "calls_missing_total": 0
+  },
+  "calls": [
+    {
+      "stage": "entry-decision",
+      "model": "deepseek-flash",
+      "timestamp": 1796125171.2508285,
+      "usage": {
+        "input": 1236,
+        "output": 187,
+        "total": 1423,
+        "cache_read": 1024
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "investigation-planning",
+      "model": "deepseek-flash",
+      "timestamp": 1796125179.4105554,
+      "usage": {
+        "input": 1652,
+        "output": 853,
+        "total": 2505,
+        "cache_read": 1408
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796125182.7106972,
+      "usage": {
+        "input": 1930,
+        "output": 74,
+        "total": 2004,
+        "cache_read": 1280
+      },
+      "usage_available": true,
+      "status": "returned",
+      "agent_id": "agent-091d63d645cc477485ae6517007412b7",
+      "plan_id": "plan-6eecb296daa81e391bad75fc50caf08886e6b54c1e5de1f20c0aebb29be0d059",
+      "task_id": "fd616f05-248d-4b0c-995f-72736b1504d5"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796125184.2717688,
+      "usage": {
+        "input": 2271,
+        "output": 135,
+        "total": 2406,
+        "cache_read": 1280
+      },
+      "usage_available": true,
+      "status": "returned",
+      "agent_id": "agent-091d63d645cc477485ae6517007412b7",
+      "plan_id": "plan-6eecb296daa81e391bad75fc50caf08886e6b54c1e5de1f20c0aebb29be0d059",
+      "task_id": "fd616f05-248d-4b0c-995f-72736b1504d5"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796125187.3549488,
+      "usage": {
+        "input": 2705,
+        "output": 433,
+        "total": 3138,
+        "cache_read": 1536
+      },
+      "usage_available": true,
+      "status": "returned",
+      "agent_id": "agent-091d63d645cc477485ae6517007412b7",
+      "plan_id": "plan-6eecb296daa81e391bad75fc50caf08886e6b54c1e5de1f20c0aebb29be0d059",
+      "task_id": "fd616f05-248d-4b0c-995f-72736b1504d5"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796125190.1606724,
+      "usage": {
+        "input": 2099,
+        "output": 465,
+        "total": 2564,
+        "cache_read": 640
+      },
+      "usage_available": true,
+      "status": "returned",
+      "agent_id": "agent-091d63d645cc477485ae6517007412b7",
+      "plan_id": "plan-6eecb296daa81e391bad75fc50caf08886e6b54c1e5de1f20c0aebb29be0d059",
+      "task_id": "fd616f05-248d-4b0c-995f-72736b1504d5"
+    },
+    {
+      "stage": "knowledge-observation",
+      "model": "deepseek-flash",
+      "timestamp": 1796125218.5931427,
+      "usage": {
+        "input": 2386,
+        "output": 4096,
+        "total": 6482,
+        "cache_read": 512
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "delegation-report",
+      "model": "deepseek-flash",
+      "timestamp": 1796125233.0498052,
+      "usage": {
+        "input": 992,
+        "output": 1983,
+        "total": 2975,
+        "cache_read": 128
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "entry-decision",
+      "model": "deepseek-flash",
+      "timestamp": 1796125236.6797993,
+      "usage": {
+        "input": 2304,
+        "output": 447,
+        "total": 2751,
+        "cache_read": 1280
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "entry-decision",
+      "model": "deepseek-flash",
+      "timestamp": 1796125238.5585942,
+      "usage": {
+        "input": 2999,
+        "output": 246,
+        "total": 3245,
+        "cache_read": 2688
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "entry-decision",
+      "model": "deepseek-flash",
+      "timestamp": 1796125246.4140687,
+      "usage": {
+        "input": 3459,
+        "output": 1249,
+        "total": 4708,
+        "cache_read": 3200
+      },
+      "usage_available": true,
+      "status": "returned"
+    }
+  ]
+}

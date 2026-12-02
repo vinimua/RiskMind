@@ -15,6 +15,8 @@ from risk_platform.workflow.persistence import planning_models  # noqa: F401
 from risk_platform.conversations import delegation  # noqa: F401
 
 
+from risk_platform import web_identity  # noqa: F401
+
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

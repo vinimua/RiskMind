@@ -15,22 +15,33 @@ celery_app.conf.update(task_serializer="json", accept_content=["json"], result_s
 def process_delegation(delegation_id):
     # Celery 收到 ID 后，如何准备依赖并进入后台处理
     import asyncio
-    from risk_platform.bootstrap import LocalSettings, local_services
+    from functools import partial
+    from risk_platform.bootstrap import RuntimeSettings, compose_services
+    from risk_platform.web_identity import WebIdentity
     from risk_platform.conversations.delegation import process
     async def run():
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
         from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
         from risk_platform.db.database import get_database_url
-        engine = create_async_engine(get_database_url())
+        url = get_database_url()
+        engine = create_async_engine(url)
+        policy_engine = create_engine(url, pool_pre_ping=True)
         try:
             sessions = async_sessionmaker(engine, expire_on_commit=False)
             # 配置与客户端也在领取后才准备；重复消息只访问领取数据库。
+            identity = WebIdentity(sessionmaker(policy_engine))
             def services_for(phase):
-                return local_services(LocalSettings.from_environment(), phase=phase, sessions=sessions)
+                settings = RuntimeSettings.from_environment()
+                return compose_services(settings, identity=identity, phase=phase, sessions=sessions,
+                    authorize_resource=partial(identity.authorize_delegation, allowed_models=settings.allowed_model_ids,
+                                               action_permissions=settings.action_permissions))
             await process(sessions, delegation_id, services_for=services_for,
                 concurrency=int(os.environ.get("RISK_DELEGATION_CONCURRENCY", "4")),
                 lease_seconds=int(os.environ.get("RISK_DELEGATION_LEASE_SECONDS", "60")))
         finally:
             await engine.dispose()
+            await asyncio.to_thread(policy_engine.dispose)
     # psycopg 的 Windows 异步连接要求 Selector 循环；每个任务独立创建并关闭循环。
     with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as loop:
         loop.run(run())

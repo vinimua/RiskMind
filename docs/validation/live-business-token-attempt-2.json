@@ -1,0 +1,274 @@
+{
+  "kind": "LIVE_MODEL_TEST_MCP",
+  "checks": {
+    "confirmed": true,
+    "report_saved": true,
+    "mcp_metric_queries": 2,
+    "replay_added_model_calls": 0
+  },
+  "summary": {
+    "calls": 12,
+    "groups": [
+      {
+        "stage": "entry-decision",
+        "model": "deepseek-flash",
+        "calls": 2,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 3720,
+          "output": 855,
+          "total": 4575,
+          "cache_read": 1408,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 2
+        }
+      },
+      {
+        "stage": "investigation-planning",
+        "model": "deepseek-flash",
+        "calls": 2,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 4171,
+          "output": 1391,
+          "total": 5562,
+          "cache_read": 1792,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 2
+        }
+      },
+      {
+        "stage": "subagent-model",
+        "model": "deepseek-flash",
+        "calls": 6,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 16937,
+          "output": 1738,
+          "total": 18675,
+          "cache_read": 5376,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 6
+        }
+      },
+      {
+        "stage": "knowledge-observation",
+        "model": "deepseek-flash",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 3736,
+          "output": 3096,
+          "total": 6832,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 1
+        }
+      },
+      {
+        "stage": "delegation-report",
+        "model": "deepseek-flash",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 1408,
+          "output": 1562,
+          "total": 2970,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 1
+        }
+      }
+    ],
+    "reported_total_tokens": 38614,
+    "calls_missing_total": 0
+  },
+  "calls": [
+    {
+      "stage": "entry-decision",
+      "model": "deepseek-flash",
+      "timestamp": 1796083395.669281,
+      "usage": {
+        "input": 1148,
+        "output": 404,
+        "total": 1552,
+        "cache_read": 384
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "investigation-planning",
+      "model": "deepseek-flash",
+      "timestamp": 1796083400.3302033,
+      "usage": {
+        "input": 1632,
+        "output": 218,
+        "total": 1850,
+        "cache_read": 0
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "investigation-planning",
+      "model": "deepseek-flash",
+      "timestamp": 1796083409.8762605,
+      "usage": {
+        "input": 2539,
+        "output": 1173,
+        "total": 3712,
+        "cache_read": 1792
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796083413.9662335,
+      "usage": {
+        "input": 2440,
+        "output": 75,
+        "total": 2515,
+        "cache_read": 0
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796083413.9901836,
+      "usage": {
+        "input": 2462,
+        "output": 73,
+        "total": 2535,
+        "cache_read": 0
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796083415.8810346,
+      "usage": {
+        "input": 2804,
+        "output": 135,
+        "total": 2939,
+        "cache_read": 1152
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796083416.0199203,
+      "usage": {
+        "input": 2782,
+        "output": 135,
+        "total": 2917,
+        "cache_read": 1152
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796083420.5525992,
+      "usage": {
+        "input": 3234,
+        "output": 685,
+        "total": 3919,
+        "cache_read": 1536
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "deepseek-flash",
+      "timestamp": 1796083420.7659318,
+      "usage": {
+        "input": 3215,
+        "output": 635,
+        "total": 3850,
+        "cache_read": 1536
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "knowledge-observation",
+      "model": "deepseek-flash",
+      "timestamp": 1796083444.6262097,
+      "usage": {
+        "input": 3736,
+        "output": 3096,
+        "total": 6832,
+        "cache_read": 0
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "delegation-report",
+      "model": "deepseek-flash",
+      "timestamp": 1796083456.8454442,
+      "usage": {
+        "input": 1408,
+        "output": 1562,
+        "total": 2970,
+        "cache_read": 0
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "entry-decision",
+      "model": "deepseek-flash",
+      "timestamp": 1796083460.3739579,
+      "usage": {
+        "input": 2572,
+        "output": 451,
+        "total": 3023,
+        "cache_read": 1024
+      },
+      "usage_available": true,
+      "status": "returned"
+    }
+  ]
+}

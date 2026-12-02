@@ -1,0 +1,60 @@
+{
+  "kind": "LIVE_MODEL_TEST_MCP",
+  "checks": {
+    "status": "FAILED",
+    "failure_type": "ExceptionGroup"
+  },
+  "response_shapes": [
+    {
+      "finish_reason": "stop",
+      "tool_names": [],
+      "has_content": true,
+      "json_keys": [
+        "answer",
+        "memory_candidate"
+      ]
+    }
+  ],
+  "summary": {
+    "calls": 1,
+    "groups": [
+      {
+        "stage": "entry-decision",
+        "model": "deepseek-flash",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 1234,
+          "output": 996,
+          "total": 2230,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 1
+        }
+      }
+    ],
+    "reported_total_tokens": 2230,
+    "calls_missing_total": 0
+  },
+  "calls": [
+    {
+      "stage": "entry-decision",
+      "model": "deepseek-flash",
+      "timestamp": 1796116000.7537837,
+      "usage": {
+        "input": 1234,
+        "output": 996,
+        "total": 2230,
+        "cache_read": 0
+      },
+      "usage_available": true,
+      "status": "returned"
+    }
+  ]
+}

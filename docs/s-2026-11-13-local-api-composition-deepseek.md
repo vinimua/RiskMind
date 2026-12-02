@@ -1,5 +1,7 @@
 # 2026-11-13：DeepSeek 本地 API 依赖组装与聊天联调
 
+> 历史实现记录。当前启动与认证方式见 [README](../README.md#多用户-web-工作台)。
+
 ## 实际范围
 
 新增 bootstrap.create_local_app 显式工厂：单用户本地 Bearer 身份 → 白名单授权 → PostgreSQL Session / Checkpointer → 原 InvestigationRunner → 两个共享 DeepSeek 客户端的 Agent → 原 EntryServices。

@@ -23,7 +23,7 @@ def create_app(*, entry_services=None, authenticate=None, services_context=None)
                 if services_context is not None:
                     # 工厂在启动时才执行；上下文负责初始化、失败清理和退出释放。
                     app.state.entry_services = await stack.enter_async_context(services_context())
-# 这时才真正进入 local_services(settings)，依次创建：
+# 这时才真正进入 compose_services(settings)，依次创建：
 # 聊天与调查 Agent
 #   → 数据库连接池、Session 工厂
 #   → 检查关键表
@@ -32,7 +32,7 @@ def create_app(*, entry_services=None, authenticate=None, services_context=None)
 #   → Embedding 客户端
 #   → Milvus 客户端
 #   → 组装 EntryServices
-# local_services() 最后执行：
+# compose_services() 最后执行：
 # yield EntryServices(...)
 # 把准备好的服务交回 main。main 再将它们挂到应用上：
                     app.state.authenticate = authenticate
@@ -48,7 +48,7 @@ def create_app(*, entry_services=None, authenticate=None, services_context=None)
 #     AsyncExitStack 的规则是：后登记的清理动作先执行。
 # main 先进入服务上下文，再登记可观测性关闭，所以退出顺序是：
 # 关闭可观测性
-#   → 退出 local_services
+#   → 退出 compose_services
 #       → 关闭 Milvus
 #       → 关闭 Embedding 客户端
 #       → 关闭 Runner

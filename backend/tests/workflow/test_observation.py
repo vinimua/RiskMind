@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from workflow_test_helpers import run_phase, run_business_nodes
+from workflow_test_helpers import run_phase
 from risk_platform.workflow.invocation import InvestigationInvocation
 from risk_platform.execution.contracts import (
     ExecutionError, KnowledgeExecutionContext, KnowledgeExecutionPayload, KnowledgeSearchToolRequest, TaskExecutionResult,
@@ -50,12 +50,17 @@ def execution(index=0, status="SUCCEEDED", empty=False):
 
 
 def current(results):
-    return {"planning_input": InitialPlanningInput(user_query=UserQuery(query="为什么下降？"),
-                                                   available_capabilities=[CapabilityType.KNOWLEDGE_RETRIEVAL]),
-            "investigation_plan": InvestigationPlan(goal="调查背景", tasks=[InvestigationTask(
-                task_id=r.task_id, objective="查历史", expected_result="知识线索", capability=r.capability,
-                status="COMPLETED" if r.status=="SUCCEEDED" else "FAILED") for r in results]),
-            "task_execution_results": results}
+    from workflow_test_helpers import state
+    from risk_platform.execution.agent_contracts import AgentResult
+    value = state(len(results))
+    for task, result in zip(value["investigation_plan"].tasks, results):
+        task.status = TaskStatus.COMPLETED if result.status == "SUCCEEDED" else TaskStatus.FAILED
+    value["task_execution_results"] = results
+    value["agent_results"] = [AgentResult(task_id=r.task_id, agent_name="knowledge",
+        status="COMPLETED" if r.status == "SUCCEEDED" else "FAILED", findings=(), unresolved_questions=(),
+        stop_reason="已结算", execution_refs=(r.execution_id,), model_calls=1, tool_calls=1, tokens_used=0) for r in results]
+    value["planning_input"] = value["planning_input"].model_copy(update={"user_query": UserQuery(query="为什么下降？")})
+    return value
 
 
 def draft(results):
@@ -82,9 +87,9 @@ def run(results, data=None, failure=None):
 def test_observation_validates_round_once_before_entering_stage(monkeypatch):
     calls = []
     original = nodes.validate_round_inputs
-    def validate(plan, results):
+    def validate(plan, results, **kwargs):
         calls.append(True)
-        return original(plan, results)
+        return original(plan, results, **kwargs)
     monkeypatch.setattr(nodes, "validate_round_inputs", validate)
     assert run([execution()]).status == "SUCCEEDED"
     assert len(calls) == 1
@@ -94,8 +99,8 @@ def test_mixed_results_keep_failure_facts_and_traceable_historical_finding():
     results = [execution(), execution(1, "FAILED"), execution(2, "REJECTED"), execution(3, empty=True)]
     observed = run(results)
     assert observed.status == "SUCCEEDED" and observed.error is None
-    assert observed.knowledge_scope == "HISTORICAL_KNOWLEDGE_ONLY"
-    assert [s.outcome for s in observed.execution_summaries] == ["KNOWLEDGE_AVAILABLE", "EXECUTION_FAILED", "EXECUTION_REJECTED", "NO_HITS"]
+    assert observed.knowledge_scope == "TOOL_RESULTS_ONLY"
+    assert [s.outcome for s in observed.execution_summaries] == ["RESULT_AVAILABLE", "EXECUTION_FAILED", "EXECUTION_REJECTED", "EMPTY_RESULT"]
     assert len(observed.execution_summaries) == 4 and observed.unresolved_questions  # 三项系统缺口 + 一项模型建议的信息缺口。
     source = observed.findings[0].sources[0]
     assert source.execution_id == "E0" and source.context_id == "P0" and source.source.chunk_id == "C0"
@@ -112,7 +117,7 @@ def test_tool_projection_preserves_states_and_sources_without_mutating_results()
     before = [r.model_dump_json() for r in results]
     projected = project_tool_results(results, max_tokens=4000)
     assert [item["outcome"] for item in projected] == [
-        "KNOWLEDGE_AVAILABLE", "NO_HITS", "EXECUTION_FAILED", "EXECUTION_REJECTED"]
+        "RESULT_AVAILABLE", "EMPTY_RESULT", "EXECUTION_FAILED", "EXECUTION_REJECTED"]
     assert projected[0]["items"][0]["content"] == results[0].payload.resolved.contexts[0].content
     assert projected[0]["items"][0]["sources"][0] == results[0].payload.resolved.contexts[0].supporting_hits[0].source.model_dump(mode="json")
     assert projected[0]["tool_name"] == "knowledge_search"
@@ -127,7 +132,7 @@ def test_tool_projection_omits_whole_context_instead_of_changing_meaning():
     projected = project_tool_results([result], context_tokens=1)
     assert projected[0]["items"] == []
     assert projected[0]["omitted_items"] == 1
-    assert projected[0]["outcome"] == "KNOWLEDGE_AVAILABLE"  # 省略不是零命中。
+    assert projected[0]["outcome"] == "RESULT_AVAILABLE"  # 省略不是零命中。
     assert result.payload.resolved.contexts  # 完整材料仍在权威结果中。
 
 
@@ -146,7 +151,7 @@ def test_observation_input_budget_failure_is_visible_as_inconclusive():
     assert "internal details" not in observed.model_dump_json()
 
 
-@pytest.mark.parametrize("status,empty,outcome", [("SUCCEEDED", True, "NO_HITS"),
+@pytest.mark.parametrize("status,empty,outcome", [("SUCCEEDED", True, "EMPTY_RESULT"),
                                                   ("FAILED", False, "EXECUTION_FAILED"),
                                                   ("REJECTED", False, "EXECUTION_REJECTED")])
 def test_no_available_knowledge_never_calls_explanation_model(status, empty, outcome):
@@ -202,7 +207,7 @@ def test_round_input_corruption_rejected_before_model(fault):
     results = [execution(), execution(1)]
     state = current(results)
     if fault == "missing":
-        results.pop()
+        state["investigation_plan"].tasks[0].status = TaskStatus.PENDING
     elif fault == "duplicate-task":
         state["investigation_plan"].tasks[1].task_id = "T0"
     elif fault == "duplicate-execution":
@@ -210,7 +215,7 @@ def test_round_input_corruption_rejected_before_model(fault):
     elif fault == "wrong-task":
         results[1] = results[1].model_copy(update={"task_id": "OTHER"})
     else:
-        state["investigation_plan"].tasks[0].status = TaskStatus.FAILED
+        state["investigation_plan"].tasks[0].status = TaskStatus.PENDING
     with pytest.raises(ObservationIntegrityError):
         validate_round_inputs(state["investigation_plan"], results)
 
@@ -236,23 +241,15 @@ def test_actual_deadline_without_partial_output():
 def test_business_observation_does_not_close_case_or_change_execution_results(monkeypatch, bad_model):
     results = [execution()]
     state = current(results)
-    pending = state["investigation_plan"].model_copy(deep=True)
-    pending.tasks[0].status = TaskStatus.PENDING
-    async def execute(*_, **__):
-        return results[0]
-    monkeypatch.setattr(registered_knowledge, "execute_knowledge_search", execute)
     class Agent:
-        def initial_plan(self, _):
-            return pending
-        def formulate_tool_call(self, *_, **__):
-            return tool_call({"query": "具体问题", "top_k": 1})
         def observe_round(self, *_, **__):
             if bad_model:
                 raise ValueError("private")
             return ObservationDraft.model_validate(draft(results))
-    output = asyncio.run(run_business_nodes(Agent(), state["planning_input"], make_runtime(
-        state["planning_input"], KnowledgeExecutionContext(actor_id="a", index_profile=IndexProfile.PARENT_CHILD),
-        allow_unscoped=True)))
+    update = asyncio.run(nodes.observation(state, investigation_agent=Agent(),
+        runtime_context=runtime_for(state["planning_input"], KnowledgeExecutionContext(
+            actor_id="a", index_profile=IndexProfile.PARENT_CHILD)), observation_phase=run_phase))
+    output = state | update | {"round_complete": True, "investigation_status": "OPEN"}
     assert output["round_complete"] is True and output["investigation_status"] == "OPEN"
     assert output["task_execution_results"] == [
         r.model_copy(update={"tool_name": "knowledge_search", "result_version": "1"}) for r in results

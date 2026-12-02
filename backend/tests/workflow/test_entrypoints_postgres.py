@@ -17,7 +17,7 @@ class Planner(Agent):
     def initial_plan(self, source, **kwargs):
         self.events.append("initial-plan")
         return InvestigationPlan(goal="Investigate",tasks=[InvestigationTask(task_id=f"T{i}",objective="history",
-            capability="KNOWLEDGE_RETRIEVAL",expected_result="clues") for i in range(2)])
+            agent_name="knowledge", agent_definition=self.definition,expected_result="clues") for i in range(2)])
 
 class Chat:
     def __init__(self): self.calls=[]

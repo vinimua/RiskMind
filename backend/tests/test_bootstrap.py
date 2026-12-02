@@ -4,13 +4,10 @@ from types import SimpleNamespace as NS
 import pytest
 from fastapi.testclient import TestClient
 from risk_platform import bootstrap
-from risk_platform.workflow.runtime import InvestigationResource
-from risk_platform.execution.contracts import KnowledgeExecutionContext
 
 
 def settings():
-    return bootstrap.LocalSettings(actor_id="local-user",api_token="test-token-"+"a"*32,
-        allowed_model_ids=("M",),knowledge_profile="parent-child-v1")
+    return bootstrap.RuntimeSettings(allowed_model_ids=("M",),knowledge_profile="parent-child-v1")
 
 
 def test_planning_capabilities_have_no_default():
@@ -31,63 +28,21 @@ def test_planning_capabilities_have_no_default():
         services._planning_source("actor", **source)
 
 
-def configure(monkeypatch):
-    for key,value in {"RISK_LOCAL_MODE":"1","RISK_LOCAL_ACTOR_ID":"local-user",
-        "RISK_LOCAL_API_TOKEN":"test-token-"+"a"*32,"RISK_ALLOWED_MODEL_IDS":'["M"]',
-        "RISK_KNOWLEDGE_PROFILE":"parent-child-v1"}.items(): monkeypatch.setenv(key,value)
-
-
-def test_local_auth_and_grants_are_explicit():
-    config=settings()
-    token=config.api_token.get_secret_value()
-    assert token not in repr(config)
-    assert config.authenticate(NS(headers={"authorization":"Bearer "+token}))=="local-user"
-    for header in ("", "Basic "+token, "Bearer wrong", "Bearer 非ASCII"):
-        with pytest.raises(PermissionError): config.authenticate(NS(headers={"authorization":header}))
-    assert config.authorize_resource("local-user","investigation:read",InvestigationResource("I","R","M"))
-    assert not config.authorize_resource("other","investigation:read",InvestigationResource("I","R","M"))
-    assert not config.authorize_resource("local-user","investigation:read",InvestigationResource("I","R","other"))
-    assert not config.authorize_resource("local-user","release",InvestigationResource("I","R","M"))
-    assert not config.authorize_conversation("local-user","chat:admin","C")
-    good=KnowledgeExecutionContext(actor_id="local-user",index_profile="parent-child-v1",scope={"model_id":"M"},max_top_k=5)
-    assert config.authorize_knowledge("local-user","knowledge:search",good)
-    for changed in ({"actor_id":"other"},{"index_profile":"baseline-v1"},{"max_top_k":6}):
-        assert not config.authorize_knowledge("local-user","knowledge:search",good.model_copy(update=changed))
-
-
-def test_controlled_action_permissions_are_explicit_and_scoped(tmp_path):
-    base = settings()
-    resource = InvestigationResource("I", "R", "M")
-    assert not base.authorize_resource("local-user", "action:approve", resource)
-    configured = bootstrap.LocalSettings.model_validate(base.model_dump() | {"report_directory": tmp_path,
-        "action_permissions": ("action:request", "action:read", "action:approve", "action:download")})
-    assert configured.authorize_resource("local-user", "action:approve", resource)
-    assert not configured.authorize_resource("local-user", "action:resolve", resource)
-    assert not configured.authorize_resource("other", "action:approve", resource)
-    assert not configured.authorize_resource("local-user", "action:approve", InvestigationResource("I", "R", "OTHER"))
-
-
-def test_explicit_enable_and_required_configuration(monkeypatch):
-    configure(monkeypatch)
-    monkeypatch.delenv("RISK_LOCAL_MODE")
-    with pytest.raises(RuntimeError,match="RISK_LOCAL_MODE"): bootstrap.create_local_app()
-    configure(monkeypatch);monkeypatch.setenv("RISK_ALLOWED_MODEL_IDS","[]")
-    with pytest.raises(ValueError): bootstrap.create_local_app()
-    configure(monkeypatch);monkeypatch.setenv("RISK_LOCAL_API_TOKEN","short")
-    with pytest.raises(ValueError): bootstrap.create_local_app()
+def identity():
+    return NS(authorize_resource=lambda *_: True, authorize_conversation=lambda *_: True,
+              authorize_knowledge=lambda *_: True)
 
 
 def test_lifespan_installs_and_clears_dependencies(monkeypatch):
     import risk_platform.main as main
-    configure(monkeypatch);events=[]
+    events=[]
     monkeypatch.setattr(main,"shutdown_observability",lambda:events.append("observability-close"))
     @asynccontextmanager
-    async def resources(config):
+    async def resources():
         events.append("open")
         yield NS()
         events.append("close")
-    monkeypatch.setattr(bootstrap,"local_services",resources)
-    app=bootstrap.create_local_app()
+    app=main.create_app(services_context=resources, authenticate=lambda request: 'account')
     assert app.state.entry_services is None
     with TestClient(app) as client:
         assert app.state.entry_services is not None and callable(app.state.authenticate)
@@ -99,10 +54,9 @@ def test_lifespan_installs_and_clears_dependencies(monkeypatch):
 @pytest.mark.parametrize("failure", ["startup", "shutdown"])
 def test_lifespan_failure_cleans_resources_and_references(monkeypatch, failure):
     import risk_platform.main as main
-    configure(monkeypatch)
     events=[]
     @asynccontextmanager
-    async def resources(config):
+    async def resources():
         try:
             events.append("open")
             if failure == "startup":
@@ -113,9 +67,8 @@ def test_lifespan_failure_cleans_resources_and_references(monkeypatch, failure):
     def shutdown():
         events.append("observability-close")
         raise RuntimeError("shutdown failed")
-    monkeypatch.setattr(bootstrap,"local_services",resources)
     monkeypatch.setattr(main,"shutdown_observability",shutdown)
-    app=bootstrap.create_local_app()
+    app=main.create_app(services_context=resources, authenticate=lambda request: 'account')
     assert events == []
     with pytest.raises(RuntimeError,match=failure + " failed"):
         with TestClient(app):
@@ -177,7 +130,7 @@ def test_resource_ownership_and_cleanup_on_partial_startup(monkeypatch, csv_enab
             timezone_offset="+08:00", window_start="2025-09-01T00:00:00+08:00",
             window_end="2026-01-01T00:00:00+08:00"),)})
     async def scenario():
-        async with bootstrap.local_services(config) as services:
+        async with bootstrap.compose_services(config, identity=identity(), phase="RUN") as services:
             from risk_platform.workflow.contracts import InitialPlanningInput,UserQuery
             source=InitialPlanningInput(user_query=UserQuery(query="test",model_id="M"),available_capabilities=["KNOWLEDGE_RETRIEVAL"])
             bound = services.tools_for("local-user",source)
@@ -188,7 +141,6 @@ def test_resource_ownership_and_cleanup_on_partial_startup(monkeypatch, csv_enab
             assert ("COMPUTATION" in planned.available_capabilities) == csv_enabled
             assert tool.execution.scope.model_id=="M" and tool.embedding_client is not None
             assert tool.milvus_client is not None and tool.session_factory is services.sessions
-            with pytest.raises(PermissionError): services.tools_for("other",source)
     asyncio.run(scenario())
     assert events==["saver-open","milvus-close","embedding-close","runner-close","saver-close","engine-close","tool-model-close","llm-close"]
     events.clear()
@@ -225,7 +177,7 @@ def test_report_resources_do_not_open_retrieval_or_runner(monkeypatch):
     monkeypatch.delenv("SILICONFLOW_API_KEY",raising=False)
     monkeypatch.delenv("MILVUS_URI",raising=False)
     async def scenario():
-        async with bootstrap.local_services(settings(),phase="REPORT") as app:
+        async with bootstrap.compose_services(settings(), identity=identity(), phase="REPORT") as app:
             assert app.runner is None and app.chat_agent is not None
     asyncio.run(scenario())
     assert events == ["database-close","model-close","client-close"]
@@ -244,7 +196,7 @@ def test_local_launcher_owns_loop_and_binds_loopback(monkeypatch):
     monkeypatch.setattr(uvicorn,"Server",Server)
     main=runpy.run_path(str(Path(__file__).resolve().parents[2]/"scripts"/"serve_local.py"))["main"]
     main()
-    assert called==[("127.0.0.1",8000,True,"risk_platform.bootstrap:create_local_app")]
+    assert called==[("127.0.0.1",8000,True,"risk_platform.web_app:create_web_app")]
 
 
 def test_http_smoke_only_sends_question_and_reads_saved_turn(monkeypatch,capsys):
@@ -259,13 +211,18 @@ def test_http_smoke_only_sends_question_and_reads_saved_turn(monkeypatch,capsys)
         def __exit__(self,*args): pass
         def post(self,path,*,json):
             called.append(path)
+            if path == "/auth/login":
+                assert json == {"username": "analyst", "password": "private-password"}
+                return NS(status_code=204)
             assert "action" not in json
             return NS(status_code=200,json=lambda:view)
         def get(self,path):
             called.append(path)
             return NS(status_code=200,json=lambda:view)
-    monkeypatch.setenv("RISK_LOCAL_API_TOKEN","private-local-token")
+    monkeypatch.setenv("RISK_WEB_ORIGIN","http://localhost:3000")
+    monkeypatch.setattr("builtins.input", lambda _: "analyst")
+    monkeypatch.setattr("getpass.getpass", lambda _: "private-password")
     monkeypatch.setattr(httpx,"Client",Client)
     main=runpy.run_path(str(Path(__file__).resolve().parents[2]/"scripts"/"smoke_chat_http.py"))["main"]
-    assert main()==0 and called==["/chat/messages","/chat/turns/T"]
-    assert "private-local-token" not in capsys.readouterr().out
+    assert main()==0 and called==["/auth/login","/chat/messages","/chat/turns/T"]
+    assert "private-password" not in capsys.readouterr().out

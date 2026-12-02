@@ -24,18 +24,72 @@ def _business_model(model, value):
 
 
 async def task_execution(state, *, investigation_agent, call, sessions):
-    """所有正式任务按已选执行者执行；不保留单次工具直通路径。"""
+    """独立任务有界并行；等待释放名额，主图统一暂停，终态按计划顺序汇总。"""
     from risk_platform.agents.subagents import execute_task
+    from langgraph.types import interrupt
+    from sqlalchemy import select
+    from risk_platform.workflow.persistence import repository as ledger
+    from risk_platform.workflow.persistence.models import AcceptedPlanRow, ControlledActionRow, TaskControlRow
+    from risk_platform.workflow.persistence.contracts import AcceptedPlan
+    from risk_platform.workflow.task_control import (
+        completed_task, cancelled_outcome, require_active, TaskCancelled, TaskWaiting,
+    )
     plan = _business_model(InvestigationPlan, state["investigation_plan"])
     source = _business_model(InitialPlanningInput, state["planning_input"])
+    async with sessions() as session:
+        accepted = ledger._read(await session.get(AcceptedPlanRow, call.execution.identity.plan_id), AcceptedPlan)
+    semaphore = asyncio.Semaphore(accepted.task_concurrency)
+
+    async def run(task):
+        async with semaphore:
+            await call.execution.guard.before_step()
+            completed = await completed_task(sessions, call, task)
+            if completed is not None:
+                return completed
+            try:
+                async with sessions.begin() as session:
+                    # 未核实的外部写入仍须走原工具恢复路径，取消不能把它变成未执行。
+                    unknown = await session.scalar(select(ControlledActionRow.action_id).where(
+                        ControlledActionRow.plan_id == accepted.plan_id, ControlledActionRow.task_id == task.task_id,
+                        ControlledActionRow.status.in_(("EXECUTING", "UNCERTAIN"))))
+                    if unknown is None:
+                        await require_active(session, accepted.plan_id, task.task_id)
+                return await execute_task(task, source, goal=plan.goal,
+                    agent=investigation_agent, call=call, sessions=sessions, budget=accepted.subagent_budget)
+            except TaskCancelled:
+                return await cancelled_outcome(sessions, call, task, model_name=investigation_agent.model
+                    if task.agent_definition.model == "inherit" else task.agent_definition.model)
+
+    async def collect(task):
+        try:
+            return await run(task)
+        except TaskWaiting as waiting:
+            return waiting
+        except asyncio.CancelledError:
+            raise
+        except BaseException as error:
+            if call.execution.guard.failure is None:
+                call.execution.guard.failure = error
+            return error
+
+    # interrupt 的恢复值不是批准。每次重放先从账本收拢所有分支，再决定是否仍需暂停。
+    branches = await asyncio.gather(*(collect(task) for task in plan.tasks))
+    errors = [item for item in branches if isinstance(item, BaseException) and not isinstance(item, TaskWaiting)]
+    if errors:
+        raise call.execution.guard.failure
+    waiting = [item.value for item in branches if isinstance(item, TaskWaiting)]
+    async with sessions() as session:
+        stopped = list(await session.scalars(select(TaskControlRow.task_id).where(
+            TaskControlRow.plan_id == accepted.plan_id, TaskControlRow.kind == "CANCEL"))) if waiting else []
+    while waiting:
+        interrupt(dict(status="WAITING_VERIFICATION" if any(w["status"] == "WAITING_VERIFICATION" for w in waiting)
+            else "WAITING_APPROVAL", pending_actions=[w["pending_action"] for w in waiting], cancelled_tasks=stopped))
     results, outcomes, tasks = [], [], []
-    for task in plan.tasks:
-        outcome, executed = await execute_task(task, source, goal=plan.goal,
-            agent=investigation_agent, call=call, sessions=sessions)
+    for task, (outcome, executed) in zip(plan.tasks, branches, strict=True):
         outcomes.append(outcome)
         known = {r.execution_id for r in results}
         results.extend(r for r in executed if r.execution_id not in known)
-        status = {"COMPLETED": TaskStatus.COMPLETED, "PARTIAL": TaskStatus.PARTIAL, "FAILED": TaskStatus.FAILED}[outcome.status]
+        status = TaskStatus(outcome.status)
         tasks.append(task.model_copy(update={"status": status}))
     return {"investigation_plan": plan.model_copy(update={"tasks": tasks}),
             "task_execution_results": results, "agent_results": outcomes}
@@ -98,8 +152,12 @@ async def _interpret_observation(
     """解释已校验的本轮结果并验证引用；材料不足或模型失败时返回不确定。"""
     summaries, _ = summarize_executions(results)
     if not any(item.outcome in ("RESULT_AVAILABLE",) for item in summaries):
+        from risk_platform.execution.agent_contracts import AgentResult
+        statuses = "、".join(f"{value.task_id}={value.status}"
+            for value in (AgentResult.model_validate(item) for item in agent_results))
         return inconclusive_observation(
-            results, "NO_KNOWLEDGE_AVAILABLE", "本轮没有可用于解释的知识，未调用解释模型",
+            results, "NO_KNOWLEDGE_AVAILABLE", "本轮没有可用于解释的知识，未调用解释模型" +
+            ("；正式任务状态：" + statuses if statuses else ""),
         )
     try:
         async with asyncio.timeout(timeout_seconds):

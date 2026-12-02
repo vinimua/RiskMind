@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 from pathlib import Path
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, BaseModel, ConfigDict, Field
 from risk_platform.memory.contracts import Identity
 from risk_platform.entrypoints import AlertRequest
 from risk_platform.conversations.contracts import ChatRequest, EntryConfirmation
@@ -17,6 +17,11 @@ from risk_platform.memory.personal_contracts import NoteContent, NoteCreate, Not
 from risk_platform.conversations.repository import stable_id
 
 router = APIRouter()
+
+
+class TaskControlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 @router.get("/delegation-review", include_in_schema=False)
@@ -145,9 +150,6 @@ def entry_response(view):
 @router.post("/chat/messages")
 async def chat(body: ChatRequest, request: Request, actor: str = Depends(principal)):
     return entry_response(await invoke(request.app.state.entry_services.chat(body, actor=actor)))
-# 当前是单用户本地模式：正确 Token 对应配置里的固定用户。actor 不是 Token，也不是 Agent，而是“这次请求由谁发起”的身份。
-# “单用户本地模式”就是：当前启动的后端，只认配置里的一个用户和一个 Token。
-
 # | 编号 | 标识什么 |
 # |---|---|
 # | `conversation_id` | 哪一段会话 |
@@ -170,6 +172,13 @@ async def confirm_chat(turn_id: str, body: EntryConfirmation, request: Request, 
 
 @router.get("/chat/turns/{turn_id}")
 async def inspect_chat(turn_id: str, request: Request, actor: str = Depends(principal)):
+    return entry_response(await invoke(request.app.state.entry_services.inspect_entry(turn_id, actor=actor)))
+
+
+@router.get("/chat/requests/{request_id}")
+async def inspect_chat_request(request_id: Identity, request: Request, actor: str = Depends(principal)):
+    # Request identity is scoped to the authenticated actor; inspect_entry still checks ownership and permissions.
+    turn_id = stable_id("turn-", actor, request_id)
     return entry_response(await invoke(request.app.state.entry_services.inspect_entry(turn_id, actor=actor)))
 
 
@@ -227,3 +236,24 @@ async def download_report(action_id: str, request: Request, actor: str = Depends
     content = await invoke(request.app.state.entry_services.download_report(action_id, actor=actor))
     return Response(content=content, media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="investigation-report.md"', "Cache-Control": "no-store"})
+
+
+@router.get("/investigations/{case_id}/tasks")
+async def investigation_tasks(case_id: str, request: Request, actor: str = Depends(principal)):
+    return await invoke(request.app.state.entry_services.investigation_tasks(case_id, actor=actor))
+
+
+@router.post("/investigations/{case_id}/plans/{plan_id}/tasks/{task_id}/cancel")
+async def cancel_task(case_id: str, plan_id: str, task_id: str, body: TaskControlRequest,
+                      request: Request, actor: str = Depends(principal)):
+    result = await invoke(request.app.state.entry_services.control_task(case_id, plan_id, task_id,
+        actor=actor, kind="CANCEL", reason=body.reason))
+    return JSONResponse(status_code=202 if "control" in result else 200, content=jsonable_encoder(result))
+
+
+@router.post("/investigations/{case_id}/plans/{plan_id}/tasks/{task_id}/continue")
+async def continue_task(case_id: str, plan_id: str, task_id: str, body: TaskControlRequest,
+                        request: Request, actor: str = Depends(principal)):
+    result = await invoke(request.app.state.entry_services.control_task(case_id, plan_id, task_id,
+        actor=actor, kind="CONTINUE", reason=body.reason))
+    return JSONResponse(status_code=202, content=jsonable_encoder(result))

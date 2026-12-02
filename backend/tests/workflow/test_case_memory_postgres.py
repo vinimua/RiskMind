@@ -1,4 +1,5 @@
 """真实 PG：Observation 原子派生记忆、快照恢复和权限。"""
+from agent_test_support import knowledge_definition
 import asyncio
 from dataclasses import replace
 import pytest
@@ -80,7 +81,7 @@ def test_history_reaches_planning_and_tool_request_without_reexecuting_old_round
             assert memory_context.memories
             self.seen.append(("planning", memory_context))
             return InvestigationPlan(goal="补充调查", tasks=[InvestigationTask(task_id="NEXT", objective="补查历史",
-                capability="KNOWLEDGE_RETRIEVAL", expected_result="线索")])
+                agent_name="knowledge", agent_definition=knowledge_definition(), expected_result="线索")])
         def formulate_tool_call(self, task, *args, **kwargs):
             if task.task_id == "NEXT":
                 assert kwargs["memory_context"].memories

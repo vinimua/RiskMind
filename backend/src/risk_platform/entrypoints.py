@@ -18,6 +18,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, TypeAdapter
 from sqlalchemy import func, select
 from risk_platform.conversations import repository as chat_store
 from risk_platform.conversations.contracts import ChatResponse
+from risk_platform.conversations.tools import ENTRY_TOOL_NAMES
 from risk_platform.memory.contracts import Identity, NonBlank
 from risk_platform.memory import personal
 from risk_platform.conversations import context as chat_context
@@ -48,7 +49,7 @@ class AlertRequest(MonitoringAlert):
 class EntryServices:
     """组合入口：身份来自 API 认证；策略、模型、工具工厂由可信应用显式注入。"""
     def __init__(self, *, sessions, runner, chat_agent, tools_for,
-                 authorize_resource, authorize_conversation, timeout_seconds=30):
+                 authorize_resource, authorize_conversation, timeout_seconds=30, entry_tools=ENTRY_TOOL_NAMES):
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
         self.sessions, self.runner, self.chat_agent = sessions, runner, chat_agent
@@ -56,6 +57,7 @@ class EntryServices:
         self.authorize_resource = authorize_resource
         self.authorize_conversation = authorize_conversation
         self.timeout_seconds = timeout_seconds
+        self.entry_tools = tuple(entry_tools)
 
     def _planning_source(self, actor, **source):
         value = InitialPlanningInput(**source, available_capabilities=[])
@@ -101,12 +103,20 @@ class EntryServices:
         """
         # 1．按主键取得案件数据库记录；此时尚未完成案件权限检查。
         row = await session.get(InvestigationRow, case_id)
-        # 第一轮是 Runner 的稳定恢复入口，用于定位原检查点。
-        # 不代表重新执行第一轮；实际当前轮次由检查点和正式后继关系确定。
-        first_round = await session.scalar(select(RoundRow).where(
+        # 普通调查从首轮检查点恢复；用户重新授权则使用该决定创建的新根轮次。
+        # 自动推进的当前轮次仍由检查点和正式后继关系确定。
+        entry_round = await session.scalar(select(RoundRow).where(
             RoundRow.investigation_id == case_id, RoundRow.round_number == 1))
+        if execute:
+            from risk_platform.workflow.persistence.models import TaskControlRow
+            continued = await session.scalar(select(RoundRow).join(TaskControlRow,
+                TaskControlRow.next_round_id == RoundRow.round_id).where(
+                TaskControlRow.investigation_id == case_id, TaskControlRow.kind == "CONTINUE")
+                .order_by(RoundRow.round_number.desc()).limit(1))
+            if continued is not None:
+                entry_round = continued
         # 案件或首轮缺失都无法构建入口上下文；权限是否允许仍由后面判断。
-        if row is None or first_round is None:
+        if row is None or entry_round is None:
             raise chat_store.ChatNotFoundError("案件不可访问")
         # 2．核对已保存载荷的摘要，并解析为正式案件契约；这不是用户授权检查。
 
@@ -120,7 +130,7 @@ class EntryServices:
         # 4．构建 Runtime，并检查案件／轮次关联、目标操作权限及工具绑定。
         # authorize_resource 传入的是服务端授权函数，供检查调用，不是授权结果。
         # 返回值供 Runner 或读取入口使用，不是模型输入，也不表示已取得运行锁。
-        return await load_runtime_context(session, investigation_id=case_id, round_id=first_round.round_id,
+        return await load_runtime_context(session, investigation_id=case_id, round_id=entry_round.round_id,
             actor_id=actor, tools=tools, authorize_resource=self.authorize_resource,
             action=InvestigationAction.CONTINUE if execute else InvestigationAction.READ,
             timeout_seconds=self.timeout_seconds)
@@ -171,6 +181,70 @@ class EntryServices:
             if row is not None:
                 return {"delegation_id":row.delegation_id, "status":row.phase, "investigation_id":case_id}
         return await self._run_case(actor, case_id)
+
+    async def control_task(self, case_id, plan_id, task_id, *, actor, kind, reason):
+        from risk_platform.workflow.task_control import decide
+        runtime = await self._runtime(actor, case_id, execute=True)
+        decision = await decide(self.sessions, runtime, plan_id, task_id, kind=kind, reason=reason)
+        if isinstance(decision, dict):
+            return decision
+        try:
+            result = await self.resume_investigation(case_id, actor=actor)
+        except RecoveryBlockedError:
+            if kind != "CANCEL":
+                raise
+            result = {"status": "STOP_REQUESTED", "investigation_id": case_id}
+        return {"control": decision.model_dump(mode="json"), "execution": result}
+
+    async def investigation_tasks(self, case_id, *, actor):
+        from dataclasses import replace
+        from risk_platform.workflow.runtime import check_runtime
+        from risk_platform.workflow.persistence.models import PlanTaskRow, OperationRow, TaskControlRow, ControlledActionRow, AttemptRow
+        from risk_platform.workflow.task_control import control_id
+        async with self.sessions() as session:
+            runtime = await self._load_runtime(session, actor, case_id, execute=False)
+            rows = list(await session.execute(select(PlanTaskRow, RoundRow).select_from(PlanTaskRow).join(AcceptedPlanRow,
+                AcceptedPlanRow.plan_id == PlanTaskRow.plan_id).join(RoundRow,
+                RoundRow.round_id == AcceptedPlanRow.round_id).where(AcceptedPlanRow.investigation_id == case_id)
+                .order_by(AcceptedPlanRow.created_at, PlanTaskRow.ordinal)))
+            items = []
+            checked_rounds = {runtime.round.round_id}
+            for task, round_row in rows:
+                if round_row.round_id not in checked_rounds:
+                    check_runtime(replace(runtime, round=ledger._read(round_row, RoundRecord)), InvestigationAction.READ)
+                    checked_rounds.add(round_row.round_id)
+                result = await session.scalar(select(ResultRow).join(InvestigationRunSelectionRow,
+                    InvestigationRunSelectionRow.result_id == ResultRow.result_id).join(OperationRow,
+                    OperationRow.operation_key == ResultRow.operation_key).where(OperationRow.plan_id == task.plan_id,
+                        OperationRow.task_id == task.task_id, OperationRow.operation_type == "AGENT_RESULT"))
+                stopped = await session.get(TaskControlRow, control_id(task.plan_id, task.task_id, "CANCEL"))
+                status = "STOP_REQUESTED" if stopped else "PENDING"
+                outcome = None
+                if result is not None:
+                    outcome = ledger.read_artifact(result).task_result
+                    status = outcome.status
+                elif not stopped:
+                    pending = await session.scalar(select(ControlledActionRow.status).where(
+                        ControlledActionRow.plan_id == task.plan_id, ControlledActionRow.task_id == task.task_id,
+                        ControlledActionRow.status.in_(("PENDING_CONFIRMATION", "EXECUTING", "UNCERTAIN"))))
+                    if pending:
+                        status = "WAITING_APPROVAL" if pending == "PENDING_CONFIRMATION" else "WAITING_VERIFICATION"
+                    elif await session.scalar(select(AttemptRow.attempt_id).join(OperationRow,
+                            OperationRow.operation_key == AttemptRow.operation_key).where(
+                            OperationRow.plan_id == task.plan_id, OperationRow.task_id == task.task_id).limit(1)):
+                        status = "RUNNING"
+                summaries = await session.scalars(select(ResultRow).join(InvestigationRunSelectionRow,
+                    InvestigationRunSelectionRow.result_id == ResultRow.result_id).join(OperationRow,
+                    OperationRow.operation_key == ResultRow.operation_key).where(OperationRow.plan_id == task.plan_id,
+                    OperationRow.task_id == task.task_id, OperationRow.operation_type == "AGENT_CONTEXT",
+                    (OperationRow.step_id.like("compact-%") | OperationRow.step_id.like("overflow-%"))).distinct())
+                items.append(dict(plan_id=task.plan_id, task_id=task.task_id, agent_id=task.agent_id,
+                    agent_name=task.agent_name, status=status, result_id=result.result_id if result else None,
+                    stop_reason=outcome.stop_reason if outcome else None,
+                    committed_summaries=sum(ledger.read_artifact(row).context["kind"] == "compact" for row in summaries),
+                    task_model_steps=outcome.model_calls if outcome else None,
+                    budget_tokens_used=outcome.tokens_used if outcome else None))
+            return items
 
     async def authorize_delegation_sources(self, session, actor, case_id, material):
         """案件读取权与每个工具的数据范围分开检查，包括回报保存后的再次读取。"""
@@ -291,7 +365,8 @@ class EntryServices:
                 ChatTurnRow, ChatTurnRow.turn_id == DelegationRow.turn_id).join(
                 EntryDecisionRow, EntryDecisionRow.turn_id == DelegationRow.turn_id).where(
                 ChatTurnRow.actor_id == actor, ChatTurnRow.conversation_id == conversation_id,
-                EntryDecisionRow.investigation_id == case_id))).one_or_none()
+                EntryDecisionRow.investigation_id == case_id).order_by(
+                    DelegationReportRow.created_at.desc(), DelegationReportRow.report_id.desc()).limit(1))).one_or_none()
             if pair is None:
                 return None
             work, report = pair
@@ -382,6 +457,7 @@ class EntryServices:
         receipt = report_export.ReportReceipt.model_validate(view["result"]["payload"])
         path = report_export.artifact_path(report_export.binding(runtime).directory, action_id)
         content = await asyncio.to_thread(path.read_bytes)
+        _authorize(actor, "action:download", view, self.authorize_resource)
         approved_hash = hashlib.sha256(view["material"]["markdown"].encode()).hexdigest()
         if receipt.artifact_id != action_id or hashlib.sha256(content).hexdigest() != receipt.sha256 or receipt.sha256 != approved_hash:
             raise ledger.LedgerIntegrityError("Report content differs from approved material")
@@ -445,7 +521,7 @@ class EntryServices:
 
     async def prepare_entry(self, request, *, actor):
         from risk_platform.conversations import action_repository as actions
-        from risk_platform.conversations.contracts import ToolInvocation
+        from risk_platform.conversations.contracts import ChatDraft, ToolInvocation
         from risk_platform.conversations.tools import validate_entry_target, EntryTargetError
         actor = TypeAdapter(Identity).validate_python(actor)
 # 同一个 request_id 再次提交时：
@@ -461,7 +537,7 @@ class EntryServices:
                 return existing
         # 模型调用发生在已提交用户消息之后，不持有事务或行锁。
         try:
-            compaction_budget = {"remaining":8}
+            compaction_budget = {"remaining":8, "tokens_remaining":48000}
             async with self.sessions() as session:
                 await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation)
                 previous = await chat_context.latest_summary(session, conversation_id, actor)
@@ -524,7 +600,8 @@ class EntryServices:
                 async with self.sessions() as session:
                     current = await actions.owned_turn(session, turn_id, actor=actor,
                         authorize=self.authorize_conversation)
-                    if to_turn >= current.turn_number:
+                    if to_turn > current.turn_number or (to_turn == current.turn_number
+                            and (read_interaction is None or from_turn != to_turn)):
                         raise ValueError("只能回查当前请求之前的历史")
                     if read_interaction is not None:
                         from risk_platform.conversations.models import ChatTurnRow
@@ -569,34 +646,82 @@ class EntryServices:
                 history, summary = await chat_context.compact_history(self.sessions, actor=actor,
                     turn_id=turn_id, request=request, agent=self.chat_agent, authorize=self.authorize_conversation,
                     previous=latest, turns=remaining, memory_index=memory_index, compaction_budget=compaction_budget,
-                    reserve_tokens=reserve + report_tokens, history_reader=True)
+                    reserve_tokens=reserve + report_tokens, history_reader=True, tool_names=self.entry_tools)
                 from risk_platform.conversations.agent import entry_request
                 return entry_request(request.message, history=history, summary=summary, memory_index=memory_index,
                     investigation_id=request.investigation_id, model_id=request.model_id, history_reader=True,
-                    investigation_report=investigation_report)[0]
+                    investigation_report=investigation_report, tool_names=self.entry_tools)[0]
+            async def authorize_reads(pairs):
+                # 摘要不能代替材料授权；被摘要覆盖的来源也须在后续使用前检查。
+                result_ids, note_ids = set(), set()
+                pending = list(pairs)
+                for pair in pending:
+                    value = json.loads(pair[1]["content"])
+                    name = pair[0]["tool_calls"][0]["function"]["name"]
+                    note = value if name == "read_memory" else value.get("note")
+                    if note is not None:
+                        note_ids.add(note["note_id"])
+                    if name == "read_investigation_result":
+                        result_ids.add(value["result_id"])
+                    if name == "read_chat_history":
+                        for historical in value.get("turns", []):
+                            messages = historical.get("read_messages", [])
+                            pending.extend([messages[i:i+2] for i in range(0, len(messages), 2)])
+                material = None
+                if result_ids:
+                    from risk_platform.conversations.delegation import DelegationMaterial
+                    material = DelegationMaterial(investigation_id=request.investigation_id, question=request.message,
+                        outcome="COMPLETED", observations=[], execution_statuses=[], result_ids=sorted(result_ids))
+                async with self.sessions() as session:
+                    await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation)
+                    for note_id in note_ids:
+                        await personal.read_note(session, actor, note_id, for_model=True)
+                    if material is not None:
+                        await self.authorize_delegation_sources(session, actor, request.investigation_id, material)
+                if material is not None:
+                    await self.authorize_delegation_remote(actor, request.investigation_id, material)
+                    async with self.sessions() as session:
+                        await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation)
+                        for note_id in note_ids:
+                            await personal.read_note(session, actor, note_id, for_model=True)
+                        await self.authorize_delegation_sources(session, actor, request.investigation_id, material)
+            async def fit_context(messages, tools, *, reserve):
+                return await chat_context.fit_reads(self.sessions, actor=actor, turn_id=turn_id,
+                    initial=messages[:2], tools=tools, reserve=reserve, agent=self.chat_agent,
+                    authorize=self.authorize_conversation, authorize_reads=authorize_reads,
+                    fit_history=fit_history, compaction_budget=compaction_budget)
             async with asyncio.timeout(self.timeout_seconds):
                 history, summary = await chat_context.compact_history(self.sessions, actor=actor,
                     turn_id=turn_id, request=request, agent=self.chat_agent, authorize=self.authorize_conversation,
                     previous=previous, turns=turns, memory_index=memory_index,
-                    compaction_budget=compaction_budget, history_reader=True, reserve_tokens=report_tokens)
+                    compaction_budget=compaction_budget, history_reader=True, reserve_tokens=report_tokens,
+                    tool_names=self.entry_tools)
                 decision = await self.chat_agent.decide(request.message,
                     history=history, summary=summary, memory_index=memory_index, read_memory=read_memory,
                     investigation_id=request.investigation_id, model_id=request.model_id,
-                    read_history=read_history, record_read=record_read, fit_history=fit_history,
-                    investigation_report=investigation_report, read_investigation=read_investigation)
+                    read_history=read_history, record_read=record_read, fit_context=fit_context,
+                    investigation_report=investigation_report, read_investigation=read_investigation,
+                    tool_names=self.entry_tools)
             # 结果有两种结构：
             # - 工具调用：工具名称、参数、目标案件、目标模型。
             # - 普通回答：回答正文与可选记忆候选。
             rejection = None
             if isinstance(decision, ToolInvocation):
-                try:
-                    validate_entry_target(request, decision)
-                except EntryTargetError as error:
-                    rejection = str(error)
+                if decision.name not in self.entry_tools:
+                    decision = ChatDraft(answer="当前对话入口不提供案件操作。")
+                else:
+                    try:
+                        validate_entry_target(request, decision)
+                    except EntryTargetError as error:
+                        rejection = str(error)
         except Exception as error:
             # 无可靠决策时，只保存失败结果；不生成替代动作或自动再次调用模型。
             code, answer = "DEPENDENCY", "入口决策未完成，没有执行入口工具。"
-            if isinstance(error, ContextBudgetExceeded):
+            if isinstance(error, PermissionError):
+                code, answer = "FORBIDDEN", "当前账号没有读取该案件的权限。"
+            elif isinstance(error, chat_store.ChatNotFoundError):
+                code, answer = "NOT_FOUND", "案件或会话不可访问。"
+            elif isinstance(error, ContextBudgetExceeded):
                 code, answer = "CONTEXT_BUDGET", "会话输入超过预算，请缩小输入后使用新的 request_id 重试；原始历史已保留。"
             elif isinstance(error, chat_context.ConversationCompactionError):
                 code, answer = "COMPACTION_FAILED", "会话摘要未完成，未执行入口工具；请使用新的 request_id 重试。"
@@ -613,7 +738,6 @@ class EntryServices:
                     await self.investigation_report(actor, conversation_id, request.investigation_id)
             await actions.save_decision(session, turn, request, decision, rejection=rejection)
             view = await actions.state(session, turn)
-        from risk_platform.conversations.contracts import ChatDraft
         if isinstance(decision, ChatDraft) and decision.memory_candidate and request.investigation_id is None:
             try:
                 async with asyncio.timeout(min(12, self.timeout_seconds)):
@@ -647,7 +771,15 @@ class EntryServices:
         confirmation = EntryConfirmation.model_validate_json(confirmation.model_dump_json())
         async with self.sessions.begin() as session:
             turn = await actions.owned_turn(session, turn_id, actor=actor, authorize=self.authorize_conversation, write=True)
-            await actions.confirm(session, turn, confirmation, actor=actor)
+            row = await actions.confirm(session, turn, confirmation, actor=actor)
+            if confirmation.confirmed and row.status == "READY":
+                decision = actions.read_decision(row, turn)
+                resource = InvestigationResource(row.investigation_id,
+                    chat_store.stable_id("round-", row.investigation_id, 1), decision.arguments.model_id)
+                # Bind the user's confirmation to current creation/continuation authority in this transaction.
+                # execute_entry checks again after this transaction, before creating and enqueueing the case.
+                for action in ("investigation:create", InvestigationAction.READ.value, InvestigationAction.CONTINUE.value):
+                    self._resource_permission(actor, action, resource)
             view = await actions.state(session, turn)
             await self._authorize_entry_result(session, actor, view)
             return view

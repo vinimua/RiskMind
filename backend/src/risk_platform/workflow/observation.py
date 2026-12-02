@@ -115,7 +115,7 @@ def validate_round_inputs(plan: InvestigationPlan, results: list[TaskExecutionRe
     task_ids = [t.task_id for t in plan.tasks]
     if not task_ids or len(set(task_ids)) != len(task_ids):
         raise ObservationIntegrityError("正式任务身份为空或重复")
-    if any(t.status not in (TaskStatus.COMPLETED, TaskStatus.PARTIAL, TaskStatus.FAILED) for t in plan.tasks):
+    if any(t.status not in (TaskStatus.COMPLETED, TaskStatus.PARTIAL, TaskStatus.FAILED, TaskStatus.CANCELLED) for t in plan.tasks):
         raise ObservationIntegrityError("解释只能读取已形成任务结果的计划")
     ids = [r.execution_id for r in results]
     if any(t.resume_from for t in plan.tasks):

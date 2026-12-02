@@ -64,7 +64,7 @@ def test_full_history_no_longer_discards_old_turns_or_clips_text(database):
                 rows=list(await s.scalars(select(ChatTurnRow).where(ChatTurnRow.conversation_id==cid).order_by(ChatTurnRow.turn_number)))
                 assert [r.turn_number for r in rows]==list(range(1,15))
                 page=await repository.history_turns(s,cid,"A",after_turn=12,limit=1)
-                assert page=={"turns":[],"through_turn_number":13}
+                assert page=={"turns":[],"through_turn_number":13,"has_more":True}
         finally: await engine.dispose()
     asyncio.run(scenario())
 
@@ -190,7 +190,7 @@ def test_external_wait_cannot_overwrite_summary_or_bypass_revocation(database, m
             async def compact():
                 return await context.compact_history(sessions, actor="A", turn_id=ids[0],
                     request=requests[0], agent=WaitingAgent(), authorize=lambda *_: allowed,
-                    previous=None, turns=list(turns), memory_index=[], compaction_budget={"remaining": 8})
+                    previous=None, turns=list(turns), memory_index=[], compaction_budget={"remaining": 8, "tokens_remaining": 48000})
 
             if change == "permission_revoked":
                 with pytest.raises(PermissionError):

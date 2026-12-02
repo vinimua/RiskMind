@@ -47,13 +47,15 @@ def test_main_reports_correct_stage_closes_client_and_never_retries(smoke,monkey
     from risk_platform.core import llm
     from risk_platform.conversations.contracts import ChatDraft
     calls=[];closed=[]
-    def decide(*args,**kwargs):
+    async def decide(*args,**kwargs):
         calls.append(1)
         if len(calls)==1: return ChatDraft(answer="ok")
         raise limited({"error":{"code":"rate_limit_exceeded"}})
-    chat=NS(decide=decide,client=NS(close=lambda:closed.append(1)))
+    chat=NS(decide=decide)
+    async def close_async(): pass
+    agent=NS(client=NS(close=lambda:closed.append(1)), tool_model=NS(root_async_client=NS(close=close_async)))
     main=smoke["main"]
-    monkeypatch.setitem(main.__globals__,"create_llm_agents",lambda:(chat,None))
+    monkeypatch.setitem(main.__globals__,"create_llm_agents",lambda:(chat,agent))
     assert main()==1 and calls==[1,1] and closed==[1]
     output=capsys.readouterr()
     assert "structured_answer: PASS" in output.out

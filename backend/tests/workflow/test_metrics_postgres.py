@@ -1,4 +1,5 @@
 """真实MCP与账本组合；仅注入显式标记的测试指标和身份。"""
+from agent_test_support import knowledge_definition
 import asyncio
 import json
 import pytest
@@ -61,7 +62,7 @@ def test_metrics_directory_commit_query_result_and_checkpoint_reuse(database, in
                     await ledger.register_round(s, RoundRecord(investigation_id="I", round_id="R", round_number=1))
                     await ledger.accept_plan(s, AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
                         plan=InvestigationPlan(goal="查询指标", tasks=[InvestigationTask(task_id="T", objective="查询样本量",
-                            expected_result="带口径与来源的数值", capability="FACT_RETRIEVAL")])))
+                            expected_result="带口径与来源的数值", agent_name="knowledge", agent_definition=knowledge_definition())])))
                 if interrupt:
                     with pytest.raises(ProcessLost):
                         await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=await runtime(sessions)))

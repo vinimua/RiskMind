@@ -134,6 +134,7 @@ async def _check_registered_operation(session, value, context):
         for result in await ledger.task_execution_results(session, value, inherited_results=inherited_results):
             if result.execution_id not in inherited_results:
                 _check_registered_result(result, context)
+    return inherited_results
 
 
 async def read_operation_history(session, expected: AgentOperationInput, *, context):

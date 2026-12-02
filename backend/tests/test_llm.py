@@ -46,6 +46,21 @@ def test_agents_share_one_client_and_explicit_model(monkeypatch):
     assert chat.tool_model is investigation.tool_model is tool_model
 
 
+def test_consecutive_worker_compositions_do_not_reuse_closed_async_transport(monkeypatch):
+    import asyncio
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only-no-network")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://example.test")
+    for _ in range(2):
+        chat, investigator = llm.create_llm_agents()
+        async_client = chat.tool_model.root_async_client
+        try:
+            assert not async_client.is_closed()
+        finally:
+            asyncio.run(async_client.close())
+            investigator.client.close()
+
+
 @pytest.mark.parametrize("value", [None, "", "   "])
 def test_model_is_required_before_creating_client(monkeypatch,value):
     if value is None: monkeypatch.delenv("DEEPSEEK_MODEL",raising=False)
@@ -60,14 +75,18 @@ def test_smoke_probes_validate_both_production_response_types():
     import runpy
     from pathlib import Path
     from risk_platform.conversations.contracts import ChatDraft, ToolInvocation
-    run=runpy.run_path(str(Path(__file__).resolve().parents[2]/"scripts"/"smoke_llm.py"))["run_probes"]
+    run=runpy.run_path(str(Path(__file__).resolve().parents[2]/"scripts"/"smoke_llm.py"))["run_probe"]
     calls=[]
-    def decide(message, **kwargs):
+    async def decide(message, **kwargs):
         calls.append(kwargs)
         if len(calls)==1: return ChatDraft(answer="PSI compares distributions.")
         return ToolInvocation(call_id="test-call",name="get_investigation_progress",arguments={"investigation_id":"smoke-case-001"})
-    run(SimpleNamespace(decide=decide))
+    import asyncio
+    asyncio.run(run(SimpleNamespace(decide=decide), "structured_answer"))
+    asyncio.run(run(SimpleNamespace(decide=decide), "native_tool_call"))
     assert len(calls)==2 and calls[0]["tool_names"]==()
     assert calls[1]["investigation_id"]=="smoke-case-001"
     with pytest.raises(ValueError,match="Expected native progress"):
-        run(SimpleNamespace(decide=lambda *args,**kwargs:ChatDraft(answer="not a tool")))
+        async def no_tool(*args, **kwargs):
+            return ChatDraft(answer="not a tool")
+        asyncio.run(run(SimpleNamespace(decide=no_tool), "native_tool_call"))

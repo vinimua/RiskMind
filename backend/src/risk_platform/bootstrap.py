@@ -1,18 +1,8 @@
-"""Explicit single-user local composition; not a production identity provider.
-
-Run: uvicorn risk_platform.bootstrap:create_local_app --factory --host 127.0.0.1
-No schema setup or external model requests happen merely by importing this module.
-
-阅读顺序：create_local_app → main.create_app 中的 lifespan → local_services → EntryServices。
-本文件是本地开发的“组合入口”：负责把已有组件接起来，不实现调查业务或第二套流程。
-配置与权限来自环境和确定性校验；客户端由应用生命周期持有，不进入可持久化业务 State。
-"""
+"""Compose shared chat, report, and investigation dependencies."""
 import asyncio
-import hmac
 import json
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import partial
 from pathlib import Path
 from typing import Literal
 from risk_platform.execution.csv_statistics import CsvDataset, CsvStatisticsTool
@@ -42,25 +32,16 @@ def required(name):
     return value
 
 
-class LocalSettings(BaseModel):
-    """Local identity and explicit grants, independent of any model output."""
-# LocalSettings 同时提供本地认证与授权规则。
-# - authenticate()：检查 Bearer Token，回答“请求者是谁”。
-# - authorize_conversation()：检查是否允许聊天操作。
-# - authorize_resource()：检查是否允许操作指定业务模型的调查。
-# - authorize_knowledge()：检查知识检索的身份、范围和上限。
-# local_services() 将依赖组装为 EntryServices，由 main 的生命周期交给接口层。
-    # 这里只保存单用户身份、授权范围和本地执行限制，不是全项目配置中心。
-    # frozen 禁止字段重新赋值；extra 拒绝未知字段；错误输出隐藏输入值。
+class RuntimeSettings(BaseModel):
+    """Server-owned business model and tool settings."""
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
-    actor_id: Identity
-    # SecretStr 和 repr=False 减少凭证被意外打印的机会；不代表凭证已加密保存。
-    api_token: SecretStr = Field(min_length=32, repr=False)
     # 这是 credit-v3 等受监测业务模型的 ID，不是 DeepSeek 等大模型名称。
     allowed_model_ids: tuple[Identity, ...] = Field(min_length=1)
     knowledge_profile: IndexProfile
     timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     max_top_k: int = Field(default=5, gt=0, strict=True)
+    task_concurrency: int = Field(default=2, ge=1, le=8, strict=True)
+    round_token_budget: int = Field(default=100000, gt=0, strict=True)
     csv_datasets: tuple[CsvDataset, ...] = ()
     report_directory: Path | None = None
     metrics_mcp_url: str | None = None
@@ -85,50 +66,23 @@ class LocalSettings(BaseModel):
 
     @classmethod
     def from_environment(cls):
-        # 必须主动开启本地模式，避免部署时无意采用单用户身份。
-        # 这里读取进程环境，不自动加载 .env；超时和 top_k 使用上面的默认值。
-        if os.environ.get("RISK_LOCAL_MODE") != "1":
-            raise RuntimeError("Set RISK_LOCAL_MODE=1 to explicitly enable single-user local authentication")
-        return cls(actor_id=required("RISK_LOCAL_ACTOR_ID"),
-            api_token=required("RISK_LOCAL_API_TOKEN"),
-            allowed_model_ids=json.loads(required("RISK_ALLOWED_MODEL_IDS")),
+        return cls(**cls.environment_settings())
+
+    @staticmethod
+    def environment_settings():
+        return dict(allowed_model_ids=json.loads(required("RISK_ALLOWED_MODEL_IDS")),
             knowledge_profile=required("RISK_KNOWLEDGE_PROFILE"),
+            task_concurrency=int(os.environ.get("RISK_TASK_CONCURRENCY", "2")),
+            round_token_budget=int(os.environ.get("RISK_ROUND_TOKEN_BUDGET", "100000")),
             csv_datasets=json.loads(os.environ.get("RISK_CSV_DATASETS", "[]")),
             report_directory=os.environ.get("RISK_REPORT_DIRECTORY") or None,
             metrics_mcp_url=os.environ.get("RISK_METRICS_MCP_URL") or None,
             metrics_mcp_token=os.environ.get("RISK_METRICS_MCP_TOKEN") or None,
             action_permissions=json.loads(os.environ.get("RISK_ACTION_PERMISSIONS", "[]")))
 
-    def authenticate(self, request):
-        # 认证回答“是谁”：校验 Authorization: Bearer <token> 后返回配置中的身份。
-        # compare_digest 使用恒定时间比较，降低普通字符串比较带来的时序泄露风险。
-        value = request.headers.get("authorization", "")
-        scheme, separator, token = value.partition(" ")
-        if (not separator or scheme.lower() != "bearer"
-                or not hmac.compare_digest(token.encode(), self.api_token.get_secret_value().encode())):
-            raise PermissionError("Invalid local bearer credential")
-        return self.actor_id
-
-    def authorize_conversation(self, actor, action, resource):
-        # 授权回答“能做什么”：本地单用户仅开放这些聊天动作；此处不使用 resource。
-        return actor == self.actor_id and action in {"chat:create", "chat:read", "chat:send"}
-
-    def authorize_resource(self, actor, action, resource):
-        # 调查操作还必须落在允许的业务模型范围内，不能只凭用户身份放行。
-        return (actor == self.actor_id and resource.model_id in self.allowed_model_ids
-                and action in {"investigation:create", "investigation:read", "investigation:continue", *self.action_permissions})
-
-    def authorize_knowledge(self, actor, action, execution):
-        # 工具调用另行核对执行身份、模型范围、索引配置及检索数量上限。
-        # 这些限制由服务端配置决定，不能由 Agent 输出扩大。
-        return (actor == self.actor_id == execution.actor_id and action == "knowledge:search"
-                and execution.scope.model_id in self.allowed_model_ids
-                and execution.index_profile == self.knowledge_profile
-                and execution.max_top_k <= self.max_top_k)
-
 
 @asynccontextmanager
-async def local_services(settings, *, phase="RUN", sessions=None):
+async def compose_services(settings, *, identity, phase, sessions=None, authorize_resource=None, entry_tools=()):
     """Own every client/pool; unwind partially completed startup on failure."""
     from openai import AsyncOpenAI
     from risk_platform.knowledge.embeddings import EmbeddingClient, EMBEDDING_MODEL, DEFAULT_SILICONFLOW_BASE_URL
@@ -154,7 +108,9 @@ async def local_services(settings, *, phase="RUN", sessions=None):
         # Fail before accepting requests if deployment migrations/checkpoints are absent.
         # 这里只检查关键表是否存在，并非完整 schema 校验；建表与迁移需部署步骤显式完成。
         async with engine.connect() as connection:
-            for table in ("chat_entry_decisions", "investigation_runs", "checkpoints", "controlled_actions", "controlled_action_audit", "investigation_planning_dialogue", "chat_delegations", "chat_delegation_reports"):
+            tables = ("chat_entry_decisions", "investigation_runs", "controlled_actions", "controlled_action_audit",
+                      "investigation_planning_dialogue", "chat_delegations", "chat_delegation_reports")
+            for table in (*tables, "checkpoints") if phase == "RUN" else tables:
                 if await connection.scalar(text("SELECT to_regclass(:name)"), {"name": table}) is None:
                     raise RuntimeError("Database schema is not prepared; apply migrations and checkpoint setup explicitly")
             # 新契约要求 0028 已部署；不以默认值回退到旧领取方式。
@@ -163,7 +119,8 @@ async def local_services(settings, *, phase="RUN", sessions=None):
         runner = embedder = milvus = None
         if phase == "RUN":
             saver = await stack.enter_async_context(postgres_checkpointer(database_url, setup=False))
-            runner = InvestigationRunner(investigator, session_factory=sessions, checkpointer=saver)
+            runner = InvestigationRunner(investigator, session_factory=sessions, checkpointer=saver,
+                task_concurrency=settings.task_concurrency, round_token_budget=settings.round_token_budget)
             stack.push_async_callback(runner.aclose)
             embedding_api = AsyncOpenAI(api_key=required("SILICONFLOW_API_KEY"),
                 base_url=os.environ.get("SILICONFLOW_BASE_URL") or DEFAULT_SILICONFLOW_BASE_URL,
@@ -190,12 +147,10 @@ async def local_services(settings, *, phase="RUN", sessions=None):
         def tools_for(actor, source):
             # 为本次调查绑定可信的检索范围。闭包复用应用资源，不把客户端塞入 State。
             model_id = source.monitoring_alert.model_id if source.monitoring_alert else source.user_query.model_id
-            if actor != settings.actor_id or model_id not in settings.allowed_model_ids:
-                raise PermissionError("Model outside local grant")
             execution = KnowledgeExecutionContext(actor_id=actor,
                 index_profile=settings.knowledge_profile, scope={"model_id": model_id},
                 max_top_k=settings.max_top_k, timeout_seconds=settings.timeout_seconds)
-            bound = (KnowledgeSearchTool(execution, settings.authorize_knowledge,
+            bound = (KnowledgeSearchTool(execution, identity.authorize_knowledge,
                 session_factory=sessions, embedding_client=embedder, milvus_client=milvus),)
             datasets = tuple(d for d in settings.csv_datasets if d.model_id == model_id)
             if metrics_client is not None:
@@ -204,25 +159,12 @@ async def local_services(settings, *, phase="RUN", sessions=None):
                           MetricDefinitionsTool(actor_id=actor, model_id=model_id, client=metrics_client))
             if datasets:
                 bound += (CsvStatisticsTool(actor_id=actor, model_id=model_id, datasets=datasets),)
-            if settings.report_directory is not None and {"action:request", "action:download"}.intersection(settings.action_permissions):
+            if settings.report_directory is not None:
                 bound += (ReportExportTool(actor_id=actor, model_id=model_id, directory=settings.report_directory),)
             return bound
 
         # yield 前完成资源准备，yield 期间由 HTTP 入口使用这些服务；退出后统一清理。
         yield EntryServices(sessions=sessions, runner=runner, chat_agent=chat,
-            tools_for=tools_for, authorize_resource=settings.authorize_resource,
-            authorize_conversation=settings.authorize_conversation,
-            timeout_seconds=settings.timeout_seconds)
-
-
-def create_local_app():
-    """Opt-in factory. Resources are initialized by main's lifespan at startup."""
-    from risk_platform.main import create_app
-
-    settings = LocalSettings.from_environment()
-    # partial 只绑定配置，不立即初始化资源；main 在生命周期启动时调用它。
-    # 创建应用时显式注入，不再事后替换 Router 的生命周期处理器。
-    return create_app(
-        services_context=partial(local_services, settings),
-        authenticate=settings.authenticate,
-    )
+            tools_for=tools_for, authorize_resource=authorize_resource or identity.authorize_resource,
+            authorize_conversation=identity.authorize_conversation,
+            timeout_seconds=settings.timeout_seconds, entry_tools=entry_tools)

@@ -1,4 +1,5 @@
 """真实 PostgreSQL 与原 Runner：委派、回报、隔离、领取和取消。"""
+from agent_test_support import knowledge_definition
 import asyncio
 from datetime import timedelta
 import pytest
@@ -100,7 +101,7 @@ def test_cancel_preserves_committed_tool_and_stops_next_task(database, monkeypat
     agent = Planner()
     retrieval(monkeypatch, agent)
     async def scenario():
-        async with resources(database, agent, setup=True) as (sessions, _, runner):
+        async with resources(database, agent, setup=True, task_concurrency=1) as (sessions, _, runner):
             app = service(sessions, runner, Parent(proposal()))
             accepted, identity = await accept(app)
             # 在首个真实工具提交后提出取消，后续阶段不得执行。
@@ -121,7 +122,7 @@ def test_cancel_preserves_committed_tool_and_stops_next_task(database, monkeypat
                 assert row.phase == "REPORT" and '"CANCELLED"' in row.material
                 results = list(await session.scalars(select(ResultRow)))
                 assert sum(phase.ledger.read_artifact(r).execution is not None for r in results) == 1
-            assert "search:T1" not in agent.events
+            assert agent.events.count("search:task") == 1
             await process(app, identity)
     asyncio.run(scenario())
 
@@ -167,9 +168,18 @@ def test_approval_confirmation_wakes_delegation_without_executing_in_http(databa
     install(monkeypatch, events, remote, "test_send")
     class PlannerWithApproval(Agent):
         skill_directory = Planner.skill_directory
+        def __init__(self, name, events):
+            super().__init__(name, events)
+            from agent_test_support import SingleToolModel
+            from risk_platform.agents.subagents import AgentDefinition
+            from test_controlled_tools import Args
+            self.definitions = {"writer": AgentDefinition(name="writer", description="受控测试操作",
+                tools=(name,), model="inherit", max_model_calls=4, max_tool_calls=3,
+                max_tokens=20000, timeout_seconds=60, system_prompt="仅执行已授权测试操作")}
+            self.tool_model = SingleToolModel(name, Args(target="test"), events)
         def initial_plan(self, source, **kwargs):
             return InvestigationPlan(goal="测试受控动作", tasks=[InvestigationTask(task_id="T",
-                objective="测试",expected_result="测试回执",capability="KNOWLEDGE_RETRIEVAL")])
+                objective="测试",expected_result="测试回执",agent_name="writer", agent_definition=self.definitions["writer"])])
     async def scenario():
         async with resources(database, PlannerWithApproval("test_send",events), setup=True) as (sessions, _, runner):
             app = service(sessions, runner, Parent(proposal()))
@@ -180,7 +190,7 @@ def test_approval_confirmation_wakes_delegation_without_executing_in_http(databa
                 async def approve_in_gap(*args, **kwargs):
                     result = await original(*args, **kwargs)
                     if result.get("status") == "WAITING_APPROVAL":
-                        action = result["pending_action"]
+                        action = result["pending_actions"][0]
                         await app.confirm_action(action["action_id"], ActionDecision(digest=action["digest"],approved=True),actor="A")
                     return result
                 app._run_case = approve_in_gap

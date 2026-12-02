@@ -1,0 +1,41 @@
+{
+  "kind": "LIVE_MODEL_TEST_MCP",
+  "checks": {},
+  "summary": {
+    "calls": 1,
+    "groups": [
+      {
+        "stage": "entry-decision",
+        "model": "deepseek-flash",
+        "calls": 1,
+        "failed_calls": 1,
+        "reported_tokens": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 1,
+          "output": 1,
+          "total": 1,
+          "cache_read": 1,
+          "cache_creation": 1
+        }
+      }
+    ],
+    "reported_total_tokens": 0,
+    "calls_missing_total": 1
+  },
+  "calls": [
+    {
+      "stage": "entry-decision",
+      "model": "deepseek-flash",
+      "timestamp": 1796083240.2457013,
+      "usage": {},
+      "usage_available": false,
+      "status": "failed_usage_unknown"
+    }
+  ]
+}

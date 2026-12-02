@@ -3,8 +3,8 @@ import json
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 from risk_platform.workflow.subagent_context import (
-    mark, compression_prefix, project_context, visible_sources, validate_context, summarize_context,
-    summary_request, apply_context,
+    mark, compression_prefix, project_context, validate_context, summarize_context,
+    summary_request, apply_context, number_sources, source_references,
 )
 
 
@@ -16,13 +16,47 @@ def interaction(index):
 
 def test_projection_keeps_pairing_and_recent_result_and_drops_citation_permission():
     messages = interaction(0) + interaction(1)
+    number_sources(messages, {})
     projected = project_context(messages, [], 100)
     assert len(projected) == 4
     assert json.loads(projected[1].content)["body_omitted"]
     assert "不得重跑" in json.loads(projected[1].content)["recovery"]
     assert not json.loads(projected[3].content).get("body_omitted")
-    assert visible_sources(projected) == {"E1": {"P1"}}
+    assert set(source_references(projected)) == {"S2"}
     assert "body_omitted" not in json.loads(messages[1].content)
+
+
+def test_reference_numbers_survive_projection_and_replay():
+    original = interaction(0) + interaction(1)
+    aliases = {}
+    view = list(original)
+    number_sources(view, aliases)
+    projected = project_context(view, [], 100)
+    assert set(source_references(projected)) == {"S2"}
+    projected += interaction(0) + interaction(2)
+    number_sources(projected, aliases)
+    assert source_references(projected) == {
+        "S1": {"execution_id": "E0", "reference": {"reference_id": "P0"}},
+        "S2": {"execution_id": "E1", "reference": {"reference_id": "P1"}},
+        "S3": {"execution_id": "E2", "reference": {"reference_id": "P2"}},
+    }
+    replay = list(original)
+    number_sources(replay, {})
+    assert source_references(replay) == {key: source_references(projected)[key] for key in ("S1", "S2")}
+
+
+def test_source_numbers_include_definition_and_metric_items():
+    messages = [
+        ToolMessage(tool_call_id="definitions", content=json.dumps(dict(execution_id="D",
+            items=[dict(reference_id="definition-0")]))),
+        ToolMessage(tool_call_id="query", content=json.dumps(dict(execution_id="Q",
+            items=[dict(reference_id="metric-0")]))),
+    ]
+    number_sources(messages, {})
+    assert source_references(messages) == {
+        "S1": {"execution_id": "D", "reference": {"reference_id": "definition-0"}},
+        "S2": {"execution_id": "Q", "reference": {"reference_id": "metric-0"}},
+    }
 
 
 def test_summary_boundary_never_splits_tool_call_and_result():
@@ -45,7 +79,7 @@ def test_invalid_summary_does_not_advance_boundary_and_keeps_actual_usage():
                 usage_metadata={"input_tokens":10,"output_tokens":3,"total_tokens":13})
     import asyncio
     context = asyncio.run(summarize_context(InvalidModel(), interaction(0), interaction(1),
-        dict(task_id="T", step=0), remaining_tokens=20000, output_tokens=2048, timeout_seconds=2))
+        dict(task_id="T", step=0), model_name="test-model", remaining_tokens=20000, output_tokens=2048, timeout_seconds=2))
     assert context["kind"] == "failed" and context["tokens"] == 13
     assert "through" not in context
     validate_context(context)
@@ -69,7 +103,7 @@ def test_oversized_summary_request_returns_known_failure_without_model_call():
     prefix[1].content = json.dumps(dict(execution_id="E", items=[dict(content='\\"' * 6000)]))
     import asyncio
     context = asyncio.run(summarize_context(NoCall(), prefix, interaction(1), dict(task_id="T", step=0),
-        remaining_tokens=100000, output_tokens=2048, timeout_seconds=1))
+        model_name="test-model", remaining_tokens=100000, output_tokens=2048, timeout_seconds=1))
     assert context == dict(kind="failed", tokens=0, elapsed=0, reason="COMPACTION_BUDGET_EXHAUSTED")
 
 

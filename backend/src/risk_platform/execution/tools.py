@@ -178,7 +178,7 @@ METRIC_DEFINITIONS = ToolDefinition(
     capability=CapabilityType.FACT_RETRIEVAL,
     execution_limits=metrics.execution_limits, validate_request=metrics.validate_request,
     result_model=metrics.DefinitionPage, to_observation_items=metrics.definition_items,
-    reference_model=metrics.MetricReference, validate_reference=metrics.no_definition_reference,
+    reference_model=metrics.MetricReference, validate_reference=metrics.validate_definition_reference,
     authorize_result=metrics.authorize_definitions, validate_result=metrics.validate_definitions,
     authorize_reuse=metrics.authorize_reuse,
 )

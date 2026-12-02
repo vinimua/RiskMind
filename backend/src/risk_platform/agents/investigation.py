@@ -5,7 +5,7 @@ from pathlib import Path
 
 from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field
-from risk_platform.core.observability import observe_generation, record_usage
+from risk_platform.core.observability import observation, record_usage
 
 from risk_platform.agents.prompts import (
     INITIAL_PLANNING_SYSTEM_PROMPT,
@@ -69,10 +69,13 @@ def initial_planning_request(planning_input, *, memory_context=None, previous_ob
     from langchain_core.utils.function_calling import convert_to_openai_tool
     from risk_platform.agents.skills import read_skill, read_execution_result, PLANNING_SKILL_PROMPT
     context_payload["available_agents"] = [{"name": d["name"], "description": d["description"]} for d in agent_catalogue]
-    context_payload["resumable_agents"] = [{k: item[k] for k in ("agent_id", "agent_name", "objective", "status")}
-                                           for item in resumable_agents]
+    context_payload["resumable_agents"] = [{k: item[k] for k in
+        ("agent_id", "agent_name", "objective", "status", "user_authorized_continuation") if k in item}
+        for item in resumable_agents]
     context_payload["task_output_rule"] = "每个任务必须填写 agent_name，选择 available_agents 中的执行者；不要输出 capability 或 agent_definition。"
     context_payload["task_output_rule"] += "继续既有工作时填写目录中的 resume_agent_id；独立任务留空，不能自行编造实例身份。"
+    context_payload["task_output_rule"] += "带 user_authorized_continuation 的实例是用户明确要求继续的任务，必须选择它并按该要求规划；此授权不代替工具审批。"
+    context_payload["task_output_rule"] += "用户取消的任务不能自动重提或换执行者绕过停止决定；只有新的明确继续要求才能续接。"
     context_payload["available_skills"] = [
         {"name": item["name"], "description": item["description"]} for item in skill_catalogue]
     messages = [
@@ -97,7 +100,6 @@ class InvestigationAgent:
             tool_names=TOOL_DEFINITIONS, skill_names={s["name"] for s in self.skill_directory.snapshot()},
             model_names={model})
 
-    @observe_generation("knowledge-observation")
     def observe_round(self, plan, results, *, planning_input=None, previous_observations=(), available_capabilities=(), skill_materials=(), agent_results=()):
         """只解释本轮真实结果；系统会再次校验所有引用，不赋予当前根因结论资格。"""
         from risk_platform.workflow.observation import ObservationDraft, build_observation_input, project_tool_results
@@ -116,13 +118,14 @@ class InvestigationAgent:
             messages[1]["content"] = json.dumps(payload, ensure_ascii=False)
         check_request_budget(dict(messages=messages, tools=[]), input_limit=24000,
                              context_window=32768, output_tokens=4096, safety_tokens=1024)
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            response_format={"type": "json_object"},
-            max_tokens=4096,
-        )
-        record_usage(response)
+        with observation("knowledge-observation", model=self.model, request=True):
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                response_format={"type": "json_object"},
+                max_tokens=4096,
+            )
+            record_usage(response)
         choice = response.choices[0]
         if choice.finish_reason != "stop" or not choice.message.content:
             raise ValueError("本轮解释未完整返回")
@@ -152,14 +155,15 @@ class InvestigationAgent:
             agent_catalogue=agent_catalogue, resumable_agents=resumable_agents)
         check_request_budget(dict(messages=messages, tools=declarations), input_limit=24000,
                              context_window=32768, output_tokens=4096, safety_tokens=1024)
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            tools=declarations,
-            response_format={"type": "json_object"},
-            max_tokens=4096,
-        )
-        record_usage(response)
+        with observation("investigation-planning", model=self.model, request=True):
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                tools=declarations,
+                response_format={"type": "json_object"},
+                max_tokens=4096,
+            )
+            record_usage(response)
         choice = response.choices[0]
         if choice.finish_reason == "tool_calls":
             message = choice.message.model_dump(include={"role", "content", "tool_calls"}, exclude_none=True)
@@ -215,7 +219,6 @@ class InvestigationAgent:
             ],
         )
 
-    @observe_generation("planning-compaction")
     def compact_planning(self, messages, *, timeout_seconds):
         """只总结已经完成的旧读取交互；来源和正式材料仍由规划账本保存。"""
         from risk_platform.conversations.agent import SUMMARY_PROMPT
@@ -225,9 +228,10 @@ class InvestigationAgent:
                    {"role":"user", "content":json.dumps(messages, ensure_ascii=False)}]
         check_request_budget(request, input_limit=24000, context_window=32768,
                              output_tokens=2048, safety_tokens=1024)
-        response = self.client.chat.completions.create(model=self.model, messages=request,
-            response_format={"type":"json_object"}, max_tokens=2048, timeout=timeout_seconds)
-        record_usage(response)
+        with observation("planning-compaction", model=self.model, request=True):
+            response = self.client.chat.completions.create(model=self.model, messages=request,
+                response_format={"type":"json_object"}, max_tokens=2048, timeout=timeout_seconds)
+            record_usage(response)
         choice = response.choices[0]
         if choice.finish_reason != "stop" or choice.message.tool_calls:
             raise ValueError("规划摘要未完整返回")

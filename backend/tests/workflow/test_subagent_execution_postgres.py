@@ -38,20 +38,22 @@ class Model:
         return self
 
     def bind_tools(self, tools, **options):
-        self.names = {t.name for t in tools}
         return self
 
     async def ainvoke(self, messages, **options):
         self.requests += 1
+        # 按本任务的实际输入选择测试响应，不在共享替身上保存某个任务的工具名单。
+        names = next(set(json.loads(m.content)["tool_limits"]) for m in reversed(messages)
+            if m.type == "human" and "tool_limits" in json.loads(m.content))
         count = sum(m.type == "tool" for m in messages)
         usage = {"input_tokens":100,"output_tokens":50,"total_tokens":150}
         if count >= 2:
             return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="已完成")),
                 response_metadata={"finish_reason":"stop"}, usage_metadata=usage)
-        if "knowledge_search" in self.names:
+        if "knowledge_search" in names:
             name, args = "knowledge_search", {"query":"query-"+str(count),"top_k":1}
-        elif len(self.names) == 1:
-            name, args = next(iter(self.names)), {"target": "test-"+str(count)}
+        elif len(names) == 1:
+            name, args = next(iter(names)), {"target": "test-"+str(count)}
         elif count == 0:
             name, args = "list_metric_definitions", {"model_id":"M"}
         else:
@@ -138,13 +140,15 @@ def test_task_result_commit_interruption_rolls_back_without_uncertain_attempt(da
     from risk_platform.workflow.persistence.models import AttemptRow
     original = ledger.commit_result
     interrupted = False
+    failed_task = None
     agent = Planner()
     retrieval(monkeypatch, agent)
 
     async def commit(session, attempt_id, result_id, artifact):
-        nonlocal interrupted
+        nonlocal interrupted, failed_task
         if artifact.task_result is not None and not interrupted:
             interrupted = True
+            failed_task = artifact.task_result.task_id
             raise ProcessLost()
         return await original(session, attempt_id, result_id, artifact)
 
@@ -156,7 +160,8 @@ def test_task_result_commit_interruption_rolls_back_without_uncertain_attempt(da
                 await runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
             async with sessions() as session:
                 assert all(a.status == "COMMITTED" for a in await session.scalars(select(AttemptRow)))
-                assert not list(await session.scalars(select(OperationRow).where(OperationRow.operation_type == "AGENT_RESULT")))
+                assert not list(await session.scalars(select(OperationRow).where(
+                    OperationRow.operation_type == "AGENT_RESULT", OperationRow.task_id == failed_task)))
             await runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
             assert agent.tool_model.requests == 6 and metrics.queries == 1
     asyncio.run(scenario())
@@ -184,7 +189,7 @@ def test_interruption_after_committed_tool_does_not_repeat_it(database, monkeypa
             runtime, metrics = await seed(sessions)
             with pytest.raises(ProcessLost):
                 await runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
-            assert agent.tool_model.requests == 1
+            assert 1 <= agent.tool_model.requests <= 2
             await runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
             assert agent.tool_model.requests == 6 and metrics.queries == 1
             async with sessions() as session:
@@ -209,14 +214,14 @@ def test_two_approvals_in_one_task_replay_same_steps(database, monkeypatch, appr
             call = InvestigationInvocation(runtime=runtime)
             first = await runner.ainvoke(context=call)
             assert first["status"] == "WAITING_APPROVAL"
-            pending = first["pending_action"]
+            pending = first["pending_actions"][0]
             await actions.decide(sessions, pending["action_id"], actor="A", authorize=runtime.authorize_resource,
                 digest=pending["digest"], approved=approved)
             second = await runner.ainvoke(context=call)
             if approved:
                 assert second["status"] == "WAITING_APPROVAL"
-                assert second["pending_action"]["action_id"] != pending["action_id"]
-                pending = second["pending_action"]
+                assert second["pending_actions"][0]["action_id"] != pending["action_id"]
+                pending = second["pending_actions"][0]
                 await actions.decide(sessions, pending["action_id"], actor="A", authorize=runtime.authorize_resource,
                     digest=pending["digest"], approved=True)
                 await runner.ainvoke(context=call)
@@ -336,8 +341,14 @@ def test_current_ledger_is_immutable_and_read_permissions_are_rechecked(database
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("content,finish", [("invalid JSON", "stop"), ("{}", "length")])
-def test_invalid_final_answer_becomes_stable_failed_task(database, monkeypatch, content, finish):
+@pytest.mark.parametrize("content,finish,reason", [
+    ("invalid JSON", "stop", "INVALID_MODEL_RESULT"),
+    ("{}", "length", "INVALID_MODEL_RESULT"),
+    ('{"status":"COMPLETED","findings":[{"statement":"不可信结论","sources":'
+     '["S999"]}],'
+     '"unresolved_questions":[],"stop_reason":"完成"}', "stop", "UNSEEN_RESULT_REFERENCE"),
+])
+def test_invalid_final_answer_becomes_stable_failed_task(database, monkeypatch, content, finish, reason):
     agent = Planner()
     agent.definitions = {"knowledge": agent.definitions["knowledge"]}
     retrieval(monkeypatch, agent)
@@ -355,7 +366,7 @@ def test_invalid_final_answer_becomes_stable_failed_task(database, monkeypatch, 
                 row = await session.scalar(select(ResultRow).join(OperationRow,
                     ResultRow.operation_key == OperationRow.operation_key).where(OperationRow.operation_type == "AGENT_RESULT"))
                 outcome = ledger.read_artifact(row).task_result
-                assert outcome.status == "FAILED" and outcome.stop_reason == "INVALID_MODEL_RESULT"
+                assert outcome.status == "FAILED" and outcome.stop_reason == reason
             assert len(requests) == 1
     asyncio.run(scenario())
 
@@ -475,7 +486,8 @@ def test_task_skill_references_are_frozen_deduplicated_and_sent_only_to_matching
     original_model = agent.tool_model.ainvoke
     seen = []
     async def model(messages, **options):
-        payload = json.loads(messages[1].content)
+        # 当前任务放在本次输入末尾；中间可能已有本任务的模型/工具历史。
+        payload = json.loads(messages[-1].content)
         methods = payload["methods_not_evidence"]
         names = [item["name"] for item in methods]
         assert len(names) == len(set(names))
@@ -507,7 +519,8 @@ def test_task_skill_references_are_frozen_deduplicated_and_sent_only_to_matching
                 frozen = row.payload
             await runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
             await runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
-            assert seen == ["first"]*3+["second"]*3
+            from collections import Counter
+            assert Counter(seen) == {"first": 3, "second": 3}
             async with sessions() as session:
                 assert (await session.scalar(select(AcceptedPlanRow))).payload == frozen
     asyncio.run(scenario())

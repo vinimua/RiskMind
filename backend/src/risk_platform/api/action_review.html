@@ -15,7 +15,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f0f5f8;padding:16px}
 <p>确认仅适用于下面展示的固定材料。修改参数需要重新申请；执行情况不明确时，先核实，不重复发送操作。</p>
 <section>
 <label>动作 ID<input id="actionId" autocomplete="off" placeholder="action-…"></label>
-<label>访问令牌<input id="token" type="password" autocomplete="off"></label>
 <small>令牌只用于本页请求，不写入地址或浏览器存储。</small><br>
 <button id="load">查看动作</button>
 </section>
@@ -45,7 +44,7 @@ let view = null, busy = false;
 function render() {
   $("review").hidden = !view;
   $("verification").hidden = !view || view.status !== "UNCERTAIN";
-  for (const id of ["load", "actionId", "token"]) $(id).disabled = busy;
+  for (const id of ["load", "actionId"]) $(id).disabled = busy;
   if (!view) return;
   $("heading").textContent = view.tool_name;
   $("summary").textContent = `案件：${view.investigation_id}　任务：${view.task_id}　状态：${view.status}　有效期至：${view.expires_at}`;
@@ -58,9 +57,8 @@ function render() {
   $("resolve").disabled = busy || view.status !== "UNCERTAIN";
 }
 async function request(path, method = "GET", body) {
-  if (!$("token").value.trim()) throw new Error("请输入访问令牌。");
   const response = await fetch(path, {method, cache: "no-store", credentials: "omit",
-    headers: {Authorization: "Bearer " + $("token").value, ...(body ? {"Content-Type": "application/json"} : {})},
+    headers: {...(body ? {"Content-Type": "application/json"} : {})},
     body: body ? JSON.stringify(body) : undefined});
   if (!response.ok) {
     const failure = await response.json();
@@ -86,7 +84,7 @@ async function decided(approved) {
   const id = view.action_id;
   const result = await (await request("/actions/" + encodeURIComponent(id) + "/confirmation", "POST", {digest: view.digest, approved})).json();
   await load(id);
-  $("message").textContent = result.pending_action ? `流程已暂停：${result.status}。待处理动作：${result.pending_action.action_id}` : "决定已保存，流程已推进。";
+  $("message").textContent = result.pending_actions?.length ? `流程已暂停：${result.status}。待处理动作：${result.pending_actions.map(a => a.action_id).join("、")}` : "决定已保存，流程已推进。";
 }
 $("load").onclick = () => run(() => load($("actionId").value.trim()));
 $("approve").onclick = () => run(() => decided(true));

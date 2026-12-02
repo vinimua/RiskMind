@@ -24,13 +24,8 @@ class ResumeModel(Model):
         if old and not response.tool_calls:
             page = old[-1]
             item = page["items"][0]
-            source = dict(execution_id=page["execution_id"])
-            if "sources" in item:
-                source.update(context_id=item["reference_id"], source=item["sources"][0], quote=item["content"])
-            else:
-                source["reference"] = dict(reference_id=item["reference_id"])
             answer = json.loads(response.content)
-            answer["findings"] = [dict(statement="此前已取得的调查材料", sources=[source])]
+            answer["findings"] = [dict(statement="此前已取得的调查材料", sources=[item["source_id"]])]
             response.content = json.dumps(answer)
         return response
 
@@ -163,8 +158,10 @@ def test_resume_rejects_invalid_source_or_context_without_new_tools(database, mo
                         assert outcome.status == "PARTIAL" and outcome.model_calls == 0
                         return outcome
                     monkeypatch.setattr("risk_platform.workflow.phase_execution.task_result_phase", save_partial)
+                    from types import SimpleNamespace
                     outcome, _ = await execute_task(task, runtime.investigation.planning_input, goal="继续", agent=agent,
-                        call=type("Call", (), {"runtime":runtime})(), sessions=sessions)
+                        call=SimpleNamespace(runtime=runtime, execution=SimpleNamespace(
+                            identity=SimpleNamespace(plan_id="P2"))), sessions=sessions)
                     assert outcome.stop_reason == "INPUT_OR_TOKEN_BUDGET_EXHAUSTED"
             assert metrics.queries == 1
             assert agent.tool_model.requests == 4

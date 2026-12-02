@@ -59,23 +59,23 @@ def test_next_planning_keeps_multiple_observation_sources_and_failures():
     def observed(identity, question, action):
         return RoundObservation(observation_id=identity, created_at=datetime.now(timezone.utc),
             status="SUCCEEDED", execution_summaries=(ExecutionObservation(
-                execution_id="E" + identity, task_id="T" + identity, status="SUCCEEDED", outcome="NO_HITS"),),
+                execution_id="E" + identity, task_id="T" + identity, status="SUCCEEDED", outcome="EMPTY_RESULT"),),
             findings=(), unresolved_questions=(question,), action=action,
             stop_reason="This agent cannot continue" if action == "STOP" else None)
 
     observations = [observed("A", "Q1", "STOP"), observed("B", "Q2", "CONTINUE")]
     content = {"goal": "Answer Q2", "tasks": [
-        {"objective": "Search version docs", "expected_result": "Version information"},
-        {"objective": "Search label docs", "expected_result": "Label information"}]}
+        {"agent_name":"knowledge-investigator", "objective": "Search version docs", "expected_result": "Version information"},
+        {"agent_name":"knowledge-investigator", "objective": "Search label docs", "expected_result": "Label information"}]}
     model, calls = agent(json.dumps(content))
     source = InitialPlanningInput(user_query=UserQuery(query="Original goal"),
                                   available_capabilities=["KNOWLEDGE_RETRIEVAL"])
     history = [{"task_id": "T0", "status": "FAILED", "outcome": "EXECUTION_FAILED", "request": None}]
     plan = model.initial_plan(source, previous_observations=observations,
-                              previous_tasks=history, remaining_task_budget=2)
+                              previous_tasks=history, remaining_task_budget=2, agent_catalogue=[model.definitions["knowledge-investigator"].model_dump(mode="json")], skill_catalogue=model.skill_directory.snapshot())
     payload = json.loads(calls[0]["messages"][1]["content"])
     assert [o["observation_id"] for o in payload["observations"]] == ["A", "B"]
     assert payload["previous_tasks"] == history and len(plan.tasks) == 2
     with pytest.raises(ValueError, match="预算"):
         model.initial_plan(source, previous_observations=observations,
-                           previous_tasks=history, remaining_task_budget=1)
+                           previous_tasks=history, remaining_task_budget=1, agent_catalogue=[model.definitions["knowledge-investigator"].model_dump(mode="json")], skill_catalogue=model.skill_directory.snapshot())

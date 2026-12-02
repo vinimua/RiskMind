@@ -9,7 +9,7 @@ from sqlalchemy import select
 from risk_platform.workflow import access
 from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.workflow.persistence.contracts import AcceptedPlan, RoundRecord
-from risk_platform.workflow.persistence.models import AcceptedPlanRow, OperationRow, PlanTaskRow, ResultRow, RoundRow
+from risk_platform.workflow.persistence.models import AcceptedPlanRow, OperationRow, PlanTaskRow, ResultRow, RoundRow, TaskControlRow
 from risk_platform.workflow.persistence.recovery_models import InvestigationRunRow, InvestigationRunSelectionRow
 from risk_platform.workflow.observation import project_tool_results
 
@@ -52,14 +52,22 @@ async def resumable_agents(session, *, runtime):
                successor.task_id.is_(None))))
     catalogue = []
     for binding, row, plan_row in rows:
+        instruction = {}
         outcome = ledger.read_artifact(row).task_result
-        if outcome.status not in ("COMPLETED", "PARTIAL"):
+        if outcome.status == "CANCELLED":
+            grant = await session.scalar(select(TaskControlRow).where(TaskControlRow.result_id == row.result_id,
+                TaskControlRow.kind == "CONTINUE", TaskControlRow.next_round_id == runtime.round.round_id))
+            if grant is None:
+                continue
+            from .task_control import TaskDecision
+            instruction = {"user_authorized_continuation": ledger._read(grant, TaskDecision).reason}
+        elif outcome.status not in ("COMPLETED", "PARTIAL"):
             continue
         plan = ledger._read(plan_row, AcceptedPlan)
         task = next(t for t in plan.plan.tasks if t.task_id == binding.task_id)
         catalogue.append(dict(agent_id=binding.agent_id, agent_name=task.agent_name, objective=task.objective,
             status=outcome.status, result_id=row.result_id, agent_definition=task.agent_definition.model_dump(mode="json"),
-            agent_materials=list(task.agent_materials)))
+            agent_materials=list(task.agent_materials), **instruction))
     return catalogue
 
 
@@ -76,8 +84,11 @@ async def history_chain(session, result_id, *, investigation_id):
             raise ledger.LedgerIntegrityError("续接来源不是当前案件的正式任务结果")
         operation = ledger.read_operation(op_row)
         outcome = ledger.read_artifact(row).task_result
-        if outcome is None or outcome.status not in ("COMPLETED", "PARTIAL"):
+        if outcome is None or outcome.status not in ("COMPLETED", "PARTIAL", "CANCELLED"):
             raise ledger.LedgerIntegrityError("只能继续已完成或已提交部分结果的子 Agent")
+        if outcome.status == "CANCELLED" and await session.scalar(select(TaskControlRow.control_id).where(
+                TaskControlRow.result_id == result_id, TaskControlRow.kind == "CONTINUE")) is None:
+            raise ledger.LedgerIntegrityError("用户取消的实例尚未重新授权")
         selections = list(await session.scalars(select(InvestigationRunSelectionRow).where(
             InvestigationRunSelectionRow.result_id == result_id)))
         if len(selections) != 1:
@@ -213,8 +224,9 @@ async def history_messages(session, history, *, context=None):
                 shown[tool.execution.execution_id] = {item["reference_id"] for item in content["items"]}
                 messages.extend((response, mark(ToolMessage(tool_call_id=response.tool_calls[0]["id"],
                     content=json.dumps(content, ensure_ascii=False)), previous.task_id, index)))
-            else:
-                messages.append(response)
+            elif index == outcome.model_calls - 1:
+                messages.append(mark(AIMessage(content=json.dumps(outcome.model_dump(mode="json"), ensure_ascii=False)),
+                    previous.task_id, index))
                 final_response = True
         if not final_response:
             # 系统预算结算没有对应的最终模型回答，此时才补充正式任务结果。
@@ -227,7 +239,7 @@ async def history_messages(session, history, *, context=None):
 # T1 → T2
 # T1 → T3
 # 只能接受其中一个。
-async def validate_resume(session, task, *, investigation_id):
+async def validate_resume(session, task, *, investigation_id, round_id):
     """接受事务锁定实例，唯一前序结果约束再防止并发分叉。"""
     await ledger._lock(session, "agent:" + task.agent_id)
     # 查询这个实例已经接受过哪些任务
@@ -238,6 +250,11 @@ async def validate_resume(session, task, *, investigation_id):
             raise ledger.LedgerConflictError("新实例身份已被使用")
         return
     chain = await history_chain(session, task.resume_from, investigation_id=investigation_id)
+    if chain[-1][3].status == "CANCELLED":
+        grant = await session.scalar(select(TaskControlRow).where(TaskControlRow.result_id == task.resume_from,
+            TaskControlRow.kind == "CONTINUE", TaskControlRow.next_round_id == round_id))
+        if grant is None:
+            raise ledger.LedgerConflictError("取消后的继续授权不属于本轮")
     # 取最后一次任务，核对实例和定义
     previous, _, _, _ = chain[-1]
     if previous.agent_id != task.agent_id or previous.agent_definition != task.agent_definition:

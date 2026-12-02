@@ -1,4 +1,5 @@
 """真实MCP协议、测试数据源；不表示已经接入生产指标或身份系统。"""
+from agent_test_support import knowledge_definition
 import asyncio
 from datetime import datetime, timezone
 import pytest
@@ -98,18 +99,30 @@ def test_window_and_atomic_result_contracts():
         MetricPage(request=query(), data_kind="TEST", status="AVAILABLE", result_set_version="S1", items=())
 
 
-def test_model_is_offered_definition_reader_and_returns_structured_read_intent():
-    from risk_platform.agents.investigation import InvestigationAgent
-    from risk_platform.execution.tools import MODEL_METRICS
-    from risk_platform.workflow.contracts import InvestigationTask, InitialPlanningInput, UserQuery
-    from tool_model_helpers import ToolModelStub, tool_response
-    model = ToolModelStub(tool_response("list_metric_definitions", {"model_id":"M"}))
-    agent = InvestigationAgent(client=None, model="test", tool_model=model)
-    call = agent.formulate_tool_call(InvestigationTask(task_id="T", objective="查询样本量",
-        expected_result="指标", capability="FACT_RETRIEVAL"),
-        InitialPlanningInput(user_query=UserQuery(query="查指标", model_id="M"),
-            available_capabilities=["FACT_RETRIEVAL"]), goal="查指标",
-        tools=[MODEL_METRICS.tool], tool_limits={}, definition_messages=[])
-    assert call["name"] == "list_metric_definitions"
-    assert len(model.binding["tools"]) == 2
-    assert model.binding["tools"][1]["function"]["name"] == "list_metric_definitions"
+def test_metric_definitions_use_regular_reference_validation():
+    from risk_platform.execution.contracts import TaskExecutionResult
+    from risk_platform.execution.tools import tool_definition
+    from risk_platform.workflow.observation import ObservationDraft, ObservationIntegrityError, validate_observation_draft
+
+    payload = asyncio.run(Source().definitions("alice", DefinitionRequest(model_id="M")))
+    tool = tool_definition("list_metric_definitions")
+    now = datetime.now(timezone.utc)
+    result = TaskExecutionResult(execution_id="E1", task_id="T", capability=tool.capability,
+        status="SUCCEEDED", started_at=now, completed_at=now, tool_name=tool.tool.name,
+        result_version=tool.result_version, payload=payload.model_dump(mode="json"))
+    source = {"execution_id": "E1", "reference": {"reference_id": "definition-0"}}
+    draft = ObservationDraft(findings=[dict(statement="样本量支持按渠道分组", sources=[source])],
+        unresolved_questions=[], action="STOP", stop_reason="已确认查询口径")
+    assert validate_observation_draft(draft, [result]) == draft
+    with pytest.raises(ObservationIntegrityError):
+        validate_observation_draft(ObservationDraft(findings=[dict(statement="支持按渠道分组",
+            sources=[dict(execution_id="E1", reference={"reference_id": "definition-999"})])],
+            unresolved_questions=[], action="STOP", stop_reason="已完成"), [result])
+
+
+def test_registry_binds_definition_and_query_schemas_together():
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    from risk_platform.execution.tools import MODEL_METRICS, METRIC_DEFINITIONS
+    declarations = [convert_to_openai_tool(d.tool) for d in (MODEL_METRICS, METRIC_DEFINITIONS)]
+    assert {d["function"]["name"] for d in declarations} == {"query_model_metrics", "list_metric_definitions"}
+    assert "model_id" in declarations[1]["function"]["parameters"]["properties"]

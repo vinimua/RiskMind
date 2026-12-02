@@ -82,7 +82,7 @@ async def accept_plan(session: AsyncSession, value: AcceptedPlan) -> AcceptedPla
     if await session.get(AcceptedPlanRow, value.plan_id) is None:
         from risk_platform.workflow.subagent_history import validate_resume
         for task in sorted(value.plan.tasks, key=lambda t: t.agent_id):
-            await validate_resume(session, task, investigation_id=value.investigation_id)
+            await validate_resume(session, task, investigation_id=value.investigation_id, round_id=value.round_id)
     row, created = await _insert(session, AcceptedPlanRow, value.plan_id, value, plan_id=value.plan_id,
                                 investigation_id=value.investigation_id, round_id=value.round_id, plan_version=value.plan_version)
     if created:
@@ -211,7 +211,7 @@ async def _observation_results(session, operation):
     if tuple(dict.fromkeys(e for r in outcomes for e in r.execution_refs)) != operation.execution_refs:
         raise LedgerIntegrityError("解释工具事实与任务结果引用不一致")
     for task, outcome in zip(plan.tasks, outcomes, strict=True):
-        task.status = {"COMPLETED": TaskStatus.COMPLETED, "PARTIAL": TaskStatus.PARTIAL, "FAILED": TaskStatus.FAILED}[outcome.status]
+        task.status = TaskStatus(outcome.status)
     validate_round_inputs(plan, results, agent_results=outcomes)
     return results
 
@@ -266,6 +266,12 @@ async def _validate_artifact(session, operation, artifact):
             raise LedgerIntegrityError("任务结果与正式任务不一致")
         else:
             outcome = artifact.task_result
+            if outcome.status == "CANCELLED":
+                from .models import TaskControlRow
+                if await session.scalar(select(TaskControlRow.control_id).where(
+                        TaskControlRow.plan_id == operation.plan_id, TaskControlRow.task_id == operation.task_id,
+                        TaskControlRow.kind == "CANCEL")) is None:
+                    raise LedgerIntegrityError("取消终态缺少用户停止决定")
             if outcome.execution_refs != operation.execution_refs:
                 raise LedgerIntegrityError("任务结果引用与阶段输入不一致")
             plan = _read(await session.get(AcceptedPlanRow, operation.plan_id), AcceptedPlan).plan

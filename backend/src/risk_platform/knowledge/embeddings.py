@@ -7,6 +7,7 @@
 import os
 
 from openai import AsyncOpenAI
+from risk_platform.core.observability import observation, record_usage
 
 
 DEFAULT_SILICONFLOW_BASE_URL = "https://api.siliconflow.cn/v1"  # OpenAI 兼容接口地址。
@@ -41,11 +42,13 @@ class EmbeddingClient:
             raise ValueError("embedding input must not contain blank text")
 
         # SDK 将文本发送给外部模型；await 等待网络结果，向量并非在这里手工计算。
-        response = await self.client.embeddings.create(
-            model=self.model,
-            input=texts,
-            encoding_format="float",  # 请求返回浮点数数组形式的向量。
-        )
+        with observation("knowledge-embedding", model=self.model, request=True):
+            response = await self.client.embeddings.create(
+                model=self.model,
+                input=texts,
+                encoding_format="float",  # 请求返回浮点数数组形式的向量。
+            )
+            record_usage(response)
         # 少一条或多一条都无法可靠配对，不能默默忽略异常结果。
         if len(response.data) != len(texts):
             raise ValueError(

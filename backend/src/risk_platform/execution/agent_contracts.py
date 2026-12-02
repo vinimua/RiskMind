@@ -13,7 +13,20 @@ class AgentAnswer(BaseModel):
     stop_reason: str = Field(min_length=1, max_length=2000)
 
 
+class AgentFindingDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    statement: str = Field(min_length=1, max_length=4000)
+    sources: tuple[str, ...] = Field(min_length=1, max_length=32)
+
+
+class AgentAnswerDraft(AgentAnswer):
+    """模型只选择短编号，正式结果由服务端解析引用后生成。"""
+    findings: tuple[AgentFindingDraft, ...] = Field(max_length=64)
+
+
 class AgentResult(AgentAnswer):
+    # CANCELLED 只能由服务端控制事实产生，不进入模型的 AgentAnswer 协议。
+    status: Literal["COMPLETED", "PARTIAL", "FAILED", "CANCELLED"]
     task_id: str = Field(min_length=1)
     agent_name: str = Field(min_length=1)
     execution_refs: tuple[str, ...]

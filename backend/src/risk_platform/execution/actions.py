@@ -7,7 +7,7 @@ import json
 from typing import Literal
 from uuid import uuid4
 
-from langgraph.types import interrupt
+from risk_platform.workflow.task_control import TaskWaiting
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
@@ -80,7 +80,7 @@ def _audit(session, row, actor, event, **detail):
 def _view(row):
     return {**_body(row), "digest": row.input_digest, "status": row.status,
         "approved": row.approved, "decided_by": row.decided_by,
-        "result_id": row.result_id}
+        "result_id": row.result_id, "resolved": row.resolution is not None}
 
 
 async def inspect(sessions, action_id, *, runtime):
@@ -197,6 +197,8 @@ async def approval_gate(sessions, call, value, definition):
         async with sessions.begin() as session:
             await authorize_run(session, runtime)
             await call.execution.guard.check(session)
+            from risk_platform.workflow.task_control import require_active
+            await require_active(session, value.plan_id, value.task_id)
             await ledger._lock(session, "controlled-action:" + action_id)
             row = await session.get(ControlledActionRow, action_id)
             if row is None:
@@ -220,12 +222,8 @@ async def approval_gate(sessions, call, value, definition):
         raise InvestigationAccessError("Action material is no longer accessible")
     if row.status == "REJECTED" and row.approved is None:
         return row  # 自动拦截重提，不制造第二次人工确认。
-    # 同一节点重放时保持 interrupt 调用顺序稳定；恢复输入不代表批准。
-    interrupt({"status": "WAITING_APPROVAL", "pending_action": _view(row)})
-    async with sessions() as session:
-        row = await session.get(ControlledActionRow, action_id)
-        if row.status == "PENDING_CONFIRMATION":
-            raise ledger.LedgerConflictError("Graph cannot resume without a saved decision")
+    if row.status == "PENDING_CONFIRMATION":
+        raise TaskWaiting("WAITING_APPROVAL", _view(row))
     return row
 
 
@@ -278,8 +276,7 @@ async def execute_approved(sessions, call, row, definition, produce):
                 saved = await session.get(ControlledActionRow, row.action_id, with_for_update=True)
                 saved.status = "UNCERTAIN"
                 _audit(session, saved, runtime.actor_id, "UNCERTAIN")
-            interrupt({"status": "WAITING_VERIFICATION", "pending_action": _view(saved)})
-            return await execute_approved(sessions, call, saved, definition, produce)
+            raise TaskWaiting("WAITING_VERIFICATION", _view(saved))
     code = None
     if row.status in {"REJECTED", "EXPIRED", "INVALIDATED"}:
         code = "ACTION_" + row.status
@@ -291,9 +288,15 @@ async def execute_approved(sessions, call, row, definition, produce):
         _authorize(row.decided_by, "action:approve", body, runtime.authorize_resource)
         if await policy.precondition(sessions, runtime, material) is not True:
             code = "ACTION_INVALIDATED"
+    await call.execution.guard.before_step()
     async with sessions.begin() as session:
         await authorize_run(session, runtime)
         await call.execution.guard.check(session)
+        from risk_platform.workflow.task_control import require_active, TaskCancelled
+        try:
+            await require_active(session, row.plan_id, row.task_id)
+        except TaskCancelled:
+            code = "ACTION_INVALIDATED"
         saved = await session.get(ControlledActionRow, row.action_id, with_for_update=True)
         if code is None:
             # precondition 可能等待外部服务；领取前重新核对批准权限和期限。
@@ -318,5 +321,4 @@ async def execute_approved(sessions, call, row, definition, produce):
             saved = await session.get(ControlledActionRow, row.action_id, with_for_update=True)
             saved.status = "UNCERTAIN"
             _audit(session, saved, runtime.actor_id, "UNCERTAIN")
-        interrupt({"status": "WAITING_VERIFICATION", "pending_action": _view(saved)})
-        return await execute_approved(sessions, call, saved, definition, produce)
+        raise TaskWaiting("WAITING_VERIFICATION", _view(saved))

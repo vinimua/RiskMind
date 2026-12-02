@@ -101,8 +101,11 @@ async def history_turns(session, conversation_id, actor, *, after_turn=0, limit=
         ChatTurnRow.turn_number > after_turn, ChatTurnRow.status == "SUCCEEDED",
         ChatTurnRow.action.in_(("CHAT", "AUTO", "ENTRY_DECISION"))).order_by(ChatTurnRow.turn_number)
     if limit is not None:
-        statement = statement.limit(limit)
+        statement = statement.limit(limit + 1)
     rows = list((await session.execute(statement)).all())
+    has_more = limit is not None and len(rows) > limit
+    if has_more:
+        rows = rows[:limit]
     turns = []
     readable = {}
     read_groups = {}
@@ -156,7 +159,8 @@ async def history_turns(session, conversation_id, actor, *, after_turn=0, limit=
             if read_messages:
                 turn["read_messages"] = read_messages
         turns.append(turn)
-    return {"turns": turns, "through_turn_number": rows[-1][0].turn_number if rows else after_turn}
+    return {"turns": turns, "through_turn_number": rows[-1][0].turn_number if rows else after_turn,
+            "has_more": has_more}
 
 
 async def complete_turn(session, response):

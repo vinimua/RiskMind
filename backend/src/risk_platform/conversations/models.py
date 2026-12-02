@@ -10,7 +10,10 @@ class ConversationRow(Base):
     conversation_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False)
-    __table_args__ = (UniqueConstraint("conversation_id", "owner_id", name="uq_chat_owner"),)
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "owner_id", name="uq_chat_owner"),
+        Index("ix_chat_conversations_owner_page", "owner_id", "conversation_id"),
+    )
 
 
 class ChatTurnRow(Base):
@@ -52,6 +55,17 @@ class ChatReadRow(Base):
     digest: Mapped[str] = mapped_column(String(64), nullable=False)
     __table_args__ = (ForeignKeyConstraint(["turn_id"], ["chat_turns.turn_id"]),
                       CheckConstraint("sequence >= 0", name="ck_chat_read_sequence"))
+
+
+class ChatReadContextRow(Base):
+    """本轮读取的不可变压缩视图；只保存摘要、覆盖序号及移出标识。"""
+    __tablename__ = "chat_read_contexts"
+    turn_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    __table_args__ = (ForeignKeyConstraint(["turn_id"], ["chat_turns.turn_id"]),
+                      CheckConstraint("version > 0", name="ck_chat_read_context_version"))
 
 
 class ConversationSummaryRow(Base):

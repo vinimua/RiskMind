@@ -1,3 +1,4 @@
+from agent_test_support import knowledge_definition
 from langchain_core.tools import StructuredTool
 from langchain_core.runnables import RunnableConfig
 """异构只读测试工具：同一任务循环、预算、账本和检查点，不注册进生产环境。"""
@@ -60,7 +61,7 @@ def install(monkeypatch, events, capability=CapabilityType.COMPUTATION):
         events.append("execute")
         now = datetime.now(timezone.utc)
         return TaskExecutionResult(execution_id="numeric-" + task.task_id, task_id=task.task_id,
-            capability=task.capability, tool_name="test_numeric_read", result_version="1",
+            capability=capability, tool_name="test_numeric_read", result_version="1",
             status="SUCCEEDED", started_at=now, completed_at=now,
             payload={"dataset": request.dataset, "value": 0.31})
 
@@ -94,6 +95,8 @@ class Agent:
 
     def __init__(self, events):
         self.events = events
+        from agent_test_support import SingleToolModel
+        self.tool_model = SingleToolModel("test_numeric_read", {"dataset":"dataset-v1"}, events)
 
     def formulate_tool_call(self, *args, **kwargs):
         self.events.append("query")
@@ -107,18 +110,25 @@ class Agent:
             unresolved_questions=[], action="STOP", stop_reason="Test query answered")
 
 
-def test_numeric_tool_uses_same_execution_and_observation_nodes(monkeypatch):
+def test_numeric_tool_uses_registered_result_and_observation_contracts(monkeypatch):
     from test_runtime import make_runtime
     from dataclasses import replace
     events = []
     install(monkeypatch, events)
     source = InitialPlanningInput(user_query=UserQuery(query="Read numeric result", model_id="M"),
                                   available_capabilities=["COMPUTATION"])
-    task = InvestigationTask(task_id="T", objective="Read value", expected_result="Numeric result", capability="COMPUTATION")
+    task = InvestigationTask(task_id="T", objective="Read value", expected_result="Numeric result", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)}))
     state = dict(planning_input=source, investigation_plan=InvestigationPlan(goal="Read value", tasks=[task]))
     runtime = replace(make_runtime(source), actor_id="A", tools=(Binding(),))
     async def scenario():
-        state.update(await nodes.task_execution(state, investigation_agent=Agent(events), runtime_context=runtime, query_phase=run_phase, tool_phase=run_phase))
+        from risk_platform.execution.agent_contracts import AgentResult
+        result = await tools.TOOL_DEFINITIONS["test_numeric_read"].tool.ainvoke({"dataset":"dataset-v1"},
+            config={"configurable":{"runtime": runtime, "task": task}})
+        state["task_execution_results"] = [result]
+        from risk_platform.workflow.contracts import TaskStatus
+        task.status = TaskStatus.COMPLETED
+        state["agent_results"] = [AgentResult(task_id=task.task_id, agent_name="knowledge", status="COMPLETED", findings=(),
+            unresolved_questions=(), stop_reason="完成", execution_refs=(result.execution_id,), model_calls=1, tool_calls=1, tokens_used=0)]
         state.update(await nodes.observation(state, investigation_agent=Agent(events), runtime_context=runtime, observation_phase=run_phase))
         assert state["observation"].status == "SUCCEEDED"
         assert state["observation"].knowledge_scope == "TOOL_RESULTS_ONLY"
@@ -171,12 +181,12 @@ def test_numeric_tool_persists_and_reopens_without_execution(database, monkeypat
                 await ledger.register_investigation(session, InvestigationRecord(investigation_id="I", created_by="A", planning_input=source))
                 await ledger.register_round(session, RoundRecord(investigation_id="I", round_id="R", round_number=1))
                 await ledger.accept_plan(session, AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
-                    plan=InvestigationPlan(goal="Read numeric result", tasks=[InvestigationTask(task_id="T", objective="Read", expected_result="Value", capability="COMPUTATION")])))
+                    plan=InvestigationPlan(goal="Read numeric result", tasks=[InvestigationTask(task_id="T", objective="Read", expected_result="Value", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)}))])))
             first = await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=await runtime(sessions)))
             assert first["observation"].status == "SUCCEEDED"
             async with sessions() as session:
-                assert len(list(await session.scalars(select(ResultRow)))) == 3
-                assert {row.operation_type for row in await session.scalars(select(OperationRow))} == {"QUERY_FORMULATION", "TOOL_EXECUTION", "OBSERVATION"}
+                assert len(list(await session.scalars(select(ResultRow)))) == 5
+                assert {row.operation_type for row in await session.scalars(select(OperationRow))} == {"AGENT_MODEL", "AGENT_RESULT", "TOOL_EXECUTION", "OBSERVATION"}
         before = list(events)
         async with resources(database, Agent(events)) as (sessions, saver, runner):
             second = await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=await runtime(sessions)))
@@ -214,8 +224,8 @@ def test_observation_drives_successor_and_recovers_transition(database, monkeypa
             assert kwargs["previous_observations"][0].unresolved_questions == ("Q2", "Q3")
             assert kwargs["previous_tasks"][0]["status"] == "SUCCEEDED"
             return InvestigationPlan(goal="Resolve Q2 and Q3", tasks=[
-                InvestigationTask(task_id="T" + str(len(kwargs["previous_observations"])) + "-2", objective="Resolve Q2", expected_result="Value", capability="COMPUTATION"),
-                InvestigationTask(task_id="T" + str(len(kwargs["previous_observations"])) + "-3", objective="Resolve Q3", expected_result="Value", capability="COMPUTATION")])
+                InvestigationTask(task_id="T" + str(len(kwargs["previous_observations"])) + "-2", objective="Resolve Q2", expected_result="Value", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)})),
+                InvestigationTask(task_id="T" + str(len(kwargs["previous_observations"])) + "-3", objective="Resolve Q3", expected_result="Value", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)}))])
         def observe_round(self, plan, results, **kwargs):
             draft = super().observe_round(plan, results, **kwargs)
             if results[0].task_id == "T" or interrupt_transition in ("budget", "task_budget"):
@@ -262,7 +272,7 @@ def test_observation_drives_successor_and_recovers_transition(database, monkeypa
                 await ledger.register_investigation(session, InvestigationRecord(investigation_id="I", created_by="A", planning_input=source))
                 await ledger.register_round(session, RoundRecord(investigation_id="I", round_id="R", round_number=1))
                 await ledger.accept_plan(session, AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
-                    plan=InvestigationPlan(goal="Read", tasks=[InvestigationTask(task_id="T", objective="Read", expected_result="Value", capability="COMPUTATION")])))
+                    plan=InvestigationPlan(goal="Read", tasks=[InvestigationTask(task_id="T", objective="Read", expected_result="Value", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)}))])))
             if interrupt_transition is True or interrupt_transition == "after_plan":
                 with pytest.raises(ProcessLost):
                     await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=await runtime(sessions)))

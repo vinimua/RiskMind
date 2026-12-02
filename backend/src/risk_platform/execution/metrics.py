@@ -243,12 +243,14 @@ def authorize_definitions(runtime, result):
     return result.payload is None or DefinitionPage.model_validate(result.payload).model_id == binding(runtime).model_id
 
 
-def no_definition_reference(reference, payload):
-    raise ValueError("指标口径目录不能作为案件事实引用")
+def validate_definition_reference(reference, payload):
+    ref = MetricReference.model_validate(reference)
+    if ref.reference_id not in {item["reference_id"] for item in definition_items(payload)}:
+        raise ValueError("引用不属于本次指标口径目录")
 
 
 def definition_items(payload):
-    return [dict(reference_id=f"definition-{i}", kind="METHOD_NOT_CASE_EVIDENCE",
+    return [dict(reference_id=f"definition-{i}",
         content=item.model_dump(mode="json")) for i, item in enumerate(payload.items)]
 
 

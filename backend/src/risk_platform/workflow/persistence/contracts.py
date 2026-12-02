@@ -41,13 +41,23 @@ class RoundRecord(LedgerContract):
     round_number: int = Field(gt=0, strict=True)
 
 
+class SubagentBudget(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    context_window: int = Field(default=32768, gt=3072, strict=True)
+    input_limit: int = Field(default=24000, gt=0, strict=True)
+    compact_at: int | None = Field(default=None, gt=0, strict=True)
+
+
 class AcceptedPlan(LedgerContract):
-    schema_version: Literal[4] = 4
+    schema_version: Literal[5] = 5
     investigation_id: Identity
     round_id: Identity
     plan_id: Identity
     plan_version: int = Field(gt=0, strict=True)
     plan: InvestigationPlan
+    task_concurrency: int = Field(default=2, ge=1, le=8, strict=True)
+    token_budget: int = Field(default=100000, gt=0, strict=True)
+    subagent_budget: SubagentBudget | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def pending_unique_tasks(self) -> Self:
@@ -56,6 +66,8 @@ class AcceptedPlan(LedgerContract):
             TypeAdapter(Identity).validate_python(key)
         if not ids or len(ids) != len(set(ids)) or any(t.status != TaskStatus.PENDING for t in self.plan.tasks):
             raise ValueError("接受的计划必须包含身份唯一且全部 PENDING 的正式任务")
+        if sum(task.agent_definition.max_tokens for task in self.plan.tasks) > self.token_budget:
+            raise ValueError("任务获配额度之和超过本轮预算")
         return self
 
 

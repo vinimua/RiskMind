@@ -1,4 +1,5 @@
 """真实 PostgreSQL/检查点验收；两个不同的操作共用审批和恢复路径。"""
+from agent_test_support import knowledge_definition
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -101,12 +102,12 @@ def test_approval_pauses_releases_lock_and_resumes_exactly_once(database, monkey
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
             first = await runner.ainvoke(plan_id="P", context=call)
             assert first["status"] == "WAITING_APPROVAL" and events == ["query"]
-            action_id = first["pending_action"]["action_id"]
+            action_id = first["pending_actions"][0]["action_id"]
             # A second graph invocation can acquire the lock, but cannot bypass approval.
             again = await runner.ainvoke(plan_id="P", context=call)
-            assert again["pending_action"]["action_id"] == action_id and events == ["query"]
+            assert again["pending_actions"][0]["action_id"] == action_id and events == ["query"]
             view = await actions.decide(sessions, action_id, actor="A", authorize=call.runtime.authorize_resource,
-                digest=first["pending_action"]["digest"], approved=True)
+                digest=first["pending_actions"][0]["digest"], approved=True)
             assert view["status"] == "APPROVED"
             await actions.decide(sessions, action_id, actor="A", authorize=call.runtime.authorize_resource,
                 digest=view["digest"], approved=True)
@@ -129,7 +130,7 @@ def test_controlled_action_failure_and_recovery(database, monkeypatch, mode):
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
             await seed(sessions, count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
-            pending = (await runner.ainvoke(plan_id="P", context=call))["pending_action"]
+            pending = (await runner.ainvoke(plan_id="P", context=call))["pending_actions"][0]
             action_id, digest = pending["action_id"], pending["digest"]
             with pytest.raises(ValueError):
                 await actions.decide(sessions, action_id, actor="A", authorize=call.runtime.authorize_resource,
@@ -192,7 +193,7 @@ def test_http_confirmation_uses_saved_material_and_same_runner(database, monkeyp
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
             await seed(sessions, count=1)
             trusted = await runtime(sessions, name, permissions)
-            pending = (await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=trusted)))["pending_action"]
+            pending = (await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=trusted)))["pending_actions"][0]
             services = EntryServices(sessions=sessions, runner=runner, chat_agent=None,
                 tools_for=lambda *_: trusted.tools, authorize_resource=trusted.authorize_resource,
                 authorize_conversation=lambda *_: True)
@@ -223,7 +224,7 @@ def test_report_export_uses_committed_observation_and_download_authorization(dat
     class ReportAgent(KnowledgeAgent):
         def initial_plan(self, source, **kwargs):
             return InvestigationPlan(goal="Export committed findings", tasks=[InvestigationTask(
-                task_id="EXPORT", objective="Export investigation report", expected_result="Markdown report", capability="COMPUTATION")])
+                task_id="EXPORT", objective="Export investigation report", expected_result="Markdown report", agent_name="knowledge", agent_definition=knowledge_definition())])
         def formulate_tool_call(self, task, *args, **kwargs):
             if task.task_id == "EXPORT":
                 self.events.append("query:EXPORT")
@@ -246,12 +247,12 @@ def test_report_export_uses_committed_observation_and_download_authorization(dat
                 await ledger.register_investigation(session, InvestigationRecord(investigation_id="I", created_by="A", planning_input=source))
                 await ledger.register_round(session, RoundRecord(investigation_id="I", round_id="R", round_number=1))
                 await ledger.accept_plan(session, AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
-                    plan=InvestigationPlan(goal="Investigate", tasks=[InvestigationTask(task_id="T0", objective="Read background", expected_result="Clues", capability="KNOWLEDGE_RETRIEVAL")])))
+                    plan=InvestigationPlan(goal="Investigate", tasks=[InvestigationTask(task_id="T0", objective="Read background", expected_result="Clues", agent_name="knowledge", agent_definition=knowledge_definition())])))
             trusted = await context(sessions, permission=lambda a, op, r: permissions.get(op, True))
             trusted = replace(trusted, tools=(*trusted.tools, ReportExportTool(actor_id="A", model_id="M", directory=tmp_path)))
             first = await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=trusted))
             assert first["status"] == "WAITING_APPROVAL" and not list(tmp_path.iterdir())
-            pending = first["pending_action"]
+            pending = first["pending_actions"][0]
             assert pending["material"]["observation_ids"] and "Historical knowledge" in pending["material"]["markdown"]
             def bound_tools(*_):
                 if permissions.get("restrict_knowledge"):
@@ -291,7 +292,7 @@ def test_uncertain_action_requires_authorized_evidence_or_external_verification(
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
             await seed(sessions, count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
-            pending = (await runner.ainvoke(plan_id="P", context=call))["pending_action"]
+            pending = (await runner.ainvoke(plan_id="P", context=call))["pending_actions"][0]
             action_id = pending["action_id"]
             await actions.decide(sessions, action_id, actor="A", authorize=call.runtime.authorize_resource,
                 digest=pending["digest"], approved=True)
@@ -330,7 +331,7 @@ def test_approval_policy_cannot_be_removed_while_waiting(database, monkeypatch):
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
             await seed(sessions, count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
-            pending = (await runner.ainvoke(plan_id="P", context=call))["pending_action"]
+            pending = (await runner.ainvoke(plan_id="P", context=call))["pending_actions"][0]
             from risk_platform.execution import actions
             await actions.decide(sessions, pending["action_id"], actor="A", authorize=call.runtime.authorize_resource,
                 digest=pending["digest"], approved=True)
@@ -353,7 +354,7 @@ def test_multiple_actions_pause_in_task_order_and_reuse_previous_results(databas
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
             for task_id in ("T0", "T1"):
                 result = await runner.ainvoke(plan_id="P", context=call)
-                pending = result["pending_action"]
+                pending = result["pending_actions"][0]
                 assert pending["task_id"] == task_id
                 await actions.decide(sessions, pending["action_id"], actor="A", authorize=call.runtime.authorize_resource,
                     digest=pending["digest"], approved=True)
@@ -372,7 +373,7 @@ def test_approval_material_and_audit_are_immutable_in_database(database, monkeyp
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
             await seed(sessions, count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
-            pending = (await runner.ainvoke(plan_id="P", context=call))["pending_action"]
+            pending = (await runner.ainvoke(plan_id="P", context=call))["pending_actions"][0]
             for sql in ("UPDATE controlled_actions SET payload='{}' WHERE action_id=:id",
                         "DELETE FROM controlled_action_audit WHERE action_id=:id"):
                 with pytest.raises(DBAPIError):

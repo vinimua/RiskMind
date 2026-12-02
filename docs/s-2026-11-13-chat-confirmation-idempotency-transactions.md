@@ -1,5 +1,7 @@
 # 聊天入口完整调用链：模型决策、用户确认、并发幂等与数据库事务
 
+> 历史实现记录。当前启动与认证方式见 [README](../README.md#多用户-web-工作台)。
+
 - 记录日期：2026-11-13，时区 Asia/Shanghai（UTC+08:00）。
 - 关键词：chat、confirm_chat、prepare_entry、confirm_entry、execute_entry、inspect_entry、原生工具调用、用户确认、幂等、PostgreSQL 事务、运行锁、Runner。
 - 文档性质：依据当日工作区源码整理的实现分析与审阅记录，不代表已经部署。

@@ -34,6 +34,9 @@ class RunGuard:
     # 本次持锁者身份；规划阶段可用它区分同一占用与已退出的旧占用。
     owner_id: str = field(default_factory=lambda: uuid4().hex)
     control: Callable[[bool], Awaitable[None]] | None = None
+    connection_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    failure: BaseException | None = None
 
     async def check_lock(self):
         if self.control is not None:
@@ -41,8 +44,9 @@ class RunGuard:
         if self.connection.closed or self.connection.invalidated:
             raise RecoveryFencedError("运行锁连接已失效")
         try:
-            row = (await self.connection.execute(text("SELECT pg_backend_pid(), EXISTS (SELECT 1 FROM pg_locks "
-                "WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted)"))).one()
+            async with self.connection_lock:
+                row = (await self.connection.execute(text("SELECT pg_backend_pid(), EXISTS (SELECT 1 FROM pg_locks "
+                    "WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted)"))).one()
         except Exception:
             raise RecoveryFencedError("无法确认本次运行的独占权") from None
         if row[0] != self.backend_pid or not row[1]:
@@ -50,6 +54,8 @@ class RunGuard:
 
     async def before_step(self):
         """取消只阻止后续工作；返回结果后的提交仅检查领取权，不丢弃已完成动作。"""
+        if self.failure is not None:
+            raise RecoveryBlockedError("其他任务发生基础设施错误，停止领取新步骤") from self.failure
         if self.control is not None:
             await self.control(True)
 
@@ -71,6 +77,8 @@ class RunExecutionContext:
     max_rounds: int = 3
     max_tasks: int = 24
     max_duration_seconds: float = 300.0
+    task_concurrency: int = 2
+    round_token_budget: int = 100000
 # identity           本次运行身份，不包含阶段配置
 # policy             重试与历史结果选择规则
 # guard              运行权检查

@@ -1,4 +1,5 @@
 """任务只能引用本轮实际读取的方法，模型输入按正式任务投影。"""
+from agent_test_support import knowledge_definition
 import pytest
 from risk_platform.workflow.contracts import InvestigationPlan, InvestigationTask, SkillMaterialRef
 from risk_platform.workflow.planning import select_task_methods
@@ -6,7 +7,7 @@ from risk_platform.workflow.planning import select_task_methods
 
 def plan(*refs):
     return InvestigationPlan(goal="调查", tasks=[InvestigationTask(objective="检查缺失率",
-        expected_result="统计结果", capability="COMPUTATION", skill_refs=refs)])
+        expected_result="统计结果", agent_name="knowledge", agent_definition=knowledge_definition(), skill_refs=refs)])
 
 
 def test_task_methods_select_only_referenced_files_and_reject_unread_files():

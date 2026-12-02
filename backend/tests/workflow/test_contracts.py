@@ -1,3 +1,4 @@
+from agent_test_support import knowledge_definition
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -7,7 +8,6 @@ from pydantic import ValidationError
 from risk_platform.workflow.contracts import (
     CapabilityType,
     InitialPlanningInput,
-    InvestigationPlan,
     InvestigationTask,
     MonitoringAlert,
     TaskStatus,
@@ -72,7 +72,7 @@ def test_initial_planning_input_rejects_multiple_sources() -> None:
 def test_investigation_task_defaults_are_system_managed() -> None:
     task = InvestigationTask(
         objective="检索历史案例",
-        capability=CapabilityType.KNOWLEDGE_RETRIEVAL,
+        agent_name="knowledge", agent_definition=knowledge_definition(),
         expected_result="获得历史调查经验",
     )
 
@@ -80,21 +80,12 @@ def test_investigation_task_defaults_are_system_managed() -> None:
     assert task.status is TaskStatus.PENDING
 
 
-def test_investigation_plan_contains_only_goal_and_tasks() -> None:
-    assert set(InvestigationPlan.model_fields) == {"goal", "tasks"}
-
-
-def test_capability_types_round_trip_through_json() -> None:
-    for capability in CapabilityType:
-        task = InvestigationTask(
-            objective="测试调查任务",
-            capability=capability,
-            expected_result="得到测试结果",
-        )
-
-        restored = InvestigationTask.model_validate_json(task.model_dump_json())
-
-        assert restored.capability is capability
+def test_task_executor_definition_round_trips_without_retired_capability():
+    task = InvestigationTask(objective="测试调查任务", agent_name="knowledge",
+        agent_definition=knowledge_definition(), expected_result="得到测试结果")
+    restored = InvestigationTask.model_validate_json(task.model_dump_json())
+    assert restored.agent_definition == task.agent_definition
+    assert "capability" not in restored.model_dump()
 
 
 @pytest.mark.parametrize("changes", [
@@ -119,19 +110,9 @@ def test_alert_normalizes_offsets_for_stable_digest():
     assert input_digest(shifted) == input_digest(alert)
 
 
-def test_legacy_alert_roundtrip_keeps_historical_payload_and_digest():
-    import json
-    from risk_platform.workflow.persistence.contracts import InvestigationRecord, canonical_json, input_digest
+def test_retired_alert_window_is_rejected():
     data = _monitoring_alert().model_dump(mode="json")
     data.pop("window_start"); data.pop("window_end")
     data["time_window"] = "2026-09"
-    old = {"user_query": None, "monitoring_alert": data,
-           "available_capabilities": ["KNOWLEDGE_RETRIEVAL"]}
-    source = InitialPlanningInput.model_validate(old)
-    assert json.loads(canonical_json(source)) == old
-    import hashlib
-    historical_json = json.dumps(old, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    assert input_digest(source) == hashlib.sha256(historical_json.encode("utf-8")).hexdigest()
-    record = InvestigationRecord(investigation_id="old", created_by="A", planning_input=source)
-    assert InvestigationRecord.model_validate_json(record.model_dump_json()) == record
-    with pytest.raises(ValidationError): MonitoringAlert.model_validate(data)
+    with pytest.raises(ValidationError):
+        InitialPlanningInput(monitoring_alert=data, available_capabilities=["KNOWLEDGE_RETRIEVAL"])

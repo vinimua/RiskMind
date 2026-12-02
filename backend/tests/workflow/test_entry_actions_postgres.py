@@ -9,7 +9,8 @@ from test_entrypoints_postgres import Planner, service
 from risk_platform.conversations.contracts import ChatRequest, ChatDraft, ToolInvocation, EntryConfirmation
 from risk_platform.conversations.models import ChatTurnRow, EntryDecisionRow
 from risk_platform.conversations.repository import ChatConflictError
-from risk_platform.workflow.persistence.models import InvestigationRow
+from risk_platform.workflow.persistence.models import InvestigationRow, ResultRow
+from risk_platform.workflow.persistence import repository as ledger
 from risk_platform.conversations.delegation import DelegationRow, due
 from delegation_helpers import process
 
@@ -33,6 +34,34 @@ async def count_cases(sessions):
     async with sessions() as session: return len(list(await session.scalars(select(InvestigationRow))))
 
 
+def test_candidate_cannot_replace_the_registered_agent_definition(database, monkeypatch):
+    from test_initial_planning_postgres import seed_round
+    from workflow_runner_support import context
+    from risk_platform.workflow.invocation import InvestigationInvocation
+    from risk_platform.workflow.persistence.models import AcceptedPlanRow
+    from risk_platform.workflow.persistence.repository import LedgerIntegrityError
+
+    class MismatchedPlanner(Planner):
+        def initial_plan(self, source, **kwargs):
+            plan = super().initial_plan(source, **kwargs)
+            changed = self.definition.model_copy(update={"max_model_calls": self.definition.max_model_calls + 1})
+            return plan.model_copy(update={"tasks": [task.model_copy(update={"agent_definition": changed}) for task in plan.tasks]})
+
+    agent = MismatchedPlanner()
+    retrieval(monkeypatch, agent)
+
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            await seed_round(sessions)
+            with pytest.raises(LedgerIntegrityError, match="候选执行者或续接来源不属于本轮固定目录"):
+                await runner.ainvoke(context=InvestigationInvocation(runtime=await context(sessions)))
+            async with sessions() as session:
+                assert list(await session.scalars(select(AcceptedPlanRow))) == []
+            assert agent.events == ["initial-plan"]
+
+    asyncio.run(scenario())
+
+
 def test_start_requires_confirmation_then_reuses_one_real_runner(database,monkeypatch):
     agent=Planner();retrieval(monkeypatch,agent)
     async def scenario():
@@ -53,8 +82,19 @@ def test_start_requires_confirmation_then_reuses_one_real_runner(database,monkey
             assert result.status=="SUCCEEDED" and result.result.status=="SUCCEEDED"
             assert result.investigation_id==pending.investigation_id and await count_cases(sessions)==1
             assert not agent.events
-            await process(app, (await due(sessions))[0])
-            assert agent.events==["initial-plan","query:T0","search:T0","query:T1","search:T1","observation"]
+            delegation_id = (await due(sessions))[0]
+            await process(app, delegation_id)
+            async with sessions() as session:
+                work = await session.get(DelegationRow, delegation_id)
+                assert work.phase == "REPORT", work.error
+                artifacts = [ledger.read_artifact(row) for row in await session.scalars(select(ResultRow))]
+            outcomes = [item.task_result for item in artifacts if item.task_result is not None]
+            assert {(item.task_id, item.status) for item in outcomes} == {("T0", "COMPLETED"), ("T1", "COMPLETED")}
+            executions = [item.execution for item in artifacts if item.execution is not None]
+            assert len(executions) == 2 and all(item.status == "SUCCEEDED" for item in executions)
+            assert len([item for item in artifacts if item.observation is not None]) == 1
+            assert agent.events[0] == "initial-plan" and agent.events[-1] == "observation"
+            assert agent.events.count("search:task") == 2
             events=list(agent.events)
             assert await app.execute_entry(pending.turn_id,actor="A")==result
             assert await app.confirm_entry(pending.turn_id,confirmation(pending),actor="A")==result

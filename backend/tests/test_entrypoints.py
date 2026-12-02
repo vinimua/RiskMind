@@ -27,6 +27,24 @@ def test_routes_require_server_auth_and_pass_authenticated_actor():
     assert service.calls==[("server-actor","AL1"),("server-actor","ENTRY_DECISION")]
     assert client.post("/chat/messages",json={"request_id":"Q","message":"hi","actor_id":"spoof"}).status_code==422
 
+
+def test_task_controls_use_authenticated_actor_and_strict_reason():
+    service = Services()
+    async def control(case_id, plan_id, task_id, *, actor, kind, reason):
+        service.calls.append((case_id, plan_id, task_id, actor, kind, reason))
+        return {"control": {"kind": kind}, "execution": {"status": "RUN"}}
+    async def tasks(case_id, *, actor):
+        return [{"task_id": "T", "status": "STOP_REQUESTED"}]
+    service.control_task, service.investigation_tasks = control, tasks
+    client = TestClient(create_app(entry_services=service, authenticate=lambda _: "A"))
+    for action in ("cancel", "continue"):
+        url = f"/investigations/I/plans/P/tasks/T/{action}"
+        assert client.post(url, json={"reason": "用户要求"}).status_code == 202
+        assert client.post(url, json={"reason": " ", "actor": "B"}).status_code == 422
+    assert service.calls == [("I", "P", "T", "A", "CANCEL", "用户要求"),
+                             ("I", "P", "T", "A", "CONTINUE", "用户要求")]
+    assert client.get("/investigations/I/tasks").json()[0]["status"] == "STOP_REQUESTED"
+
 @pytest.mark.parametrize("body",[
     {"request_id":"Q","message":"hi","action":"READ_INVESTIGATION"},
     {"request_id":"Q","message":"hi","action":"START_INVESTIGATION"},

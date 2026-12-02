@@ -1,0 +1,264 @@
+{
+  "kind": "SIMULATED_MODEL_TEST_MCP",
+  "checks": {
+    "confirmed": true,
+    "task_statuses": [
+      "COMPLETED"
+    ],
+    "task_stop_reasons": [
+      "测试查询完成"
+    ],
+    "tool_error_codes": [],
+    "observation_statuses": [
+      "SUCCEEDED"
+    ],
+    "report_saved": true,
+    "mcp_metric_queries": 1,
+    "replay_added_model_calls": 0,
+    "followup_answered": true,
+    "delivery_chain_passed": true,
+    "investigation_completed": true,
+    "status": "PASSED"
+  },
+  "response_shapes": [
+    {
+      "finish_reason": "tool_calls",
+      "tool_names": [
+        "start_investigation"
+      ],
+      "has_content": false,
+      "json_keys": null
+    },
+    {
+      "finish_reason": "stop",
+      "tool_names": [],
+      "has_content": true,
+      "json_keys": [
+        "answer"
+      ]
+    },
+    {
+      "finish_reason": "stop",
+      "tool_names": [],
+      "has_content": true,
+      "json_keys": [
+        "answer",
+        "memory_candidate"
+      ]
+    }
+  ],
+  "summary": {
+    "calls": 8,
+    "groups": [
+      {
+        "stage": "entry-decision",
+        "model": "validation-model-stub",
+        "calls": 2,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 200,
+          "output": 40,
+          "total": 240,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 2,
+          "cache_creation": 2
+        }
+      },
+      {
+        "stage": "investigation-planning",
+        "model": "validation-model-stub",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 100,
+          "output": 20,
+          "total": 120,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 1,
+          "cache_creation": 1
+        }
+      },
+      {
+        "stage": "subagent-model",
+        "model": "validation-model-stub",
+        "calls": 3,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 300,
+          "output": 60,
+          "total": 360,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 3,
+          "cache_creation": 3
+        }
+      },
+      {
+        "stage": "knowledge-observation",
+        "model": "validation-model-stub",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 100,
+          "output": 20,
+          "total": 120,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 1,
+          "cache_creation": 1
+        }
+      },
+      {
+        "stage": "delegation-report",
+        "model": "validation-model-stub",
+        "calls": 1,
+        "failed_calls": 0,
+        "reported_tokens": {
+          "input": 100,
+          "output": 20,
+          "total": 120,
+          "cache_read": 0,
+          "cache_creation": 0
+        },
+        "missing_usage": {
+          "input": 0,
+          "output": 0,
+          "total": 0,
+          "cache_read": 1,
+          "cache_creation": 1
+        }
+      }
+    ],
+    "reported_total_tokens": 960,
+    "calls_missing_total": 0
+  },
+  "calls": [
+    {
+      "stage": "entry-decision",
+      "model": "validation-model-stub",
+      "timestamp": 1796138105.2506244,
+      "usage": {
+        "input": 100,
+        "output": 20,
+        "total": 120
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "investigation-planning",
+      "model": "validation-model-stub",
+      "timestamp": 1796138105.7534432,
+      "usage": {
+        "input": 100,
+        "output": 20,
+        "total": 120
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "validation-model-stub",
+      "timestamp": 1796138106.29357,
+      "usage": {
+        "input": 100,
+        "output": 20,
+        "total": 120
+      },
+      "usage_available": true,
+      "status": "returned",
+      "agent_id": "agent-0423dfd09e3b410289ef7ddc4e657498",
+      "plan_id": "plan-6eecb296daa81e391bad75fc50caf08886e6b54c1e5de1f20c0aebb29be0d059",
+      "task_id": "56a1b612-bb2e-4581-9cd1-1b2728cdb583"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "validation-model-stub",
+      "timestamp": 1796138106.6845345,
+      "usage": {
+        "input": 100,
+        "output": 20,
+        "total": 120
+      },
+      "usage_available": true,
+      "status": "returned",
+      "agent_id": "agent-0423dfd09e3b410289ef7ddc4e657498",
+      "plan_id": "plan-6eecb296daa81e391bad75fc50caf08886e6b54c1e5de1f20c0aebb29be0d059",
+      "task_id": "56a1b612-bb2e-4581-9cd1-1b2728cdb583"
+    },
+    {
+      "stage": "subagent-model",
+      "model": "validation-model-stub",
+      "timestamp": 1796138106.9885669,
+      "usage": {
+        "input": 100,
+        "output": 20,
+        "total": 120
+      },
+      "usage_available": true,
+      "status": "returned",
+      "agent_id": "agent-0423dfd09e3b410289ef7ddc4e657498",
+      "plan_id": "plan-6eecb296daa81e391bad75fc50caf08886e6b54c1e5de1f20c0aebb29be0d059",
+      "task_id": "56a1b612-bb2e-4581-9cd1-1b2728cdb583"
+    },
+    {
+      "stage": "knowledge-observation",
+      "model": "validation-model-stub",
+      "timestamp": 1796138107.268504,
+      "usage": {
+        "input": 100,
+        "output": 20,
+        "total": 120
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "delegation-report",
+      "model": "validation-model-stub",
+      "timestamp": 1796138107.686559,
+      "usage": {
+        "input": 100,
+        "output": 20,
+        "total": 120
+      },
+      "usage_available": true,
+      "status": "returned"
+    },
+    {
+      "stage": "entry-decision",
+      "model": "validation-model-stub",
+      "timestamp": 1796138107.9808447,
+      "usage": {
+        "input": 100,
+        "output": 20,
+        "total": 120
+      },
+      "usage_available": true,
+      "status": "returned"
+    }
+  ]
+}

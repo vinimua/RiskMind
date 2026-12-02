@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from dataclasses import replace
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
@@ -27,7 +28,10 @@ class InvestigationRunner:
     不暴露任意 thread_id、State 更新或跳步恢复。
     """
 
-    def __init__(self, agent, *, session_factory, checkpointer):
+    def __init__(self, agent, *, session_factory, checkpointer, task_concurrency=2, round_token_budget=100000):
+        if type(task_concurrency) is not int or not 1 <= task_concurrency <= 8 or type(round_token_budget) is not int or round_token_budget <= 0:
+            raise ValueError("任务并发度和轮次预算不合法")
+        self._task_concurrency, self._round_token_budget = task_concurrency, round_token_budget
         if not isinstance(getattr(agent, "model", None), str) or not agent.model.strip():
             raise ValueError("恢复图必须固定 Agent 模型身份")
         self._agent, self._sessions = agent, session_factory
@@ -94,6 +98,8 @@ class InvestigationRunner:
         config = {"configurable": {"thread_id": run_id}}
         async with _claim(self._lock_engine, self._sessions, run_identity, context, policy,
                           allow_planning=creating_plan or preparation is not None, control=control) as invocation:
+            invocation = replace(invocation, task_concurrency=self._task_concurrency,
+                round_token_budget=self._round_token_budget)
             # 每轮最多八次读取，主图需容纳读取回边及任务、解释节点。
             config["recursion_limit"] = invocation.max_rounds * 24 + 10
             snapshot = await self._graph.aget_state(config)
@@ -105,13 +111,22 @@ class InvestigationRunner:
             active = await current_round_call(snapshot.values, root, sessions=self._sessions)
             await validate_checkpoint(snapshot.values, active.execution, sessions=self._sessions, runtime=active.runtime)
             pauses = [pause for task in snapshot.tasks for pause in task.interrupts]
-            if pauses and pauses[0].value.get("status") == "WAITING_APPROVAL":
+            if pauses:
+                await invocation.guard.before_step()
                 from risk_platform.execution.actions import inspect as inspect_action
-                pending = await inspect_action(self._sessions, pauses[0].value["pending_action"]["action_id"],
-                    runtime=active.runtime)
-                if pending["status"] == "PENDING_CONFIRMATION":
+                from risk_platform.workflow.persistence.models import TaskControlRow
+                from risk_platform.workflow.task_control import control_id
+                pending = [await inspect_action(self._sessions, action["action_id"], runtime=active.runtime)
+                    for action in pauses[0].value["pending_actions"]]
+                async with self._sessions() as session:
+                    cancelled = any([await session.get(TaskControlRow, control_id(active.execution.identity.plan_id,
+                        action["task_id"], "CANCEL")) is not None and action["task_id"] not in pauses[0].value["cancelled_tasks"]
+                        for action in pending])
+                unchanged = all(action["status"] == "PENDING_CONFIRMATION" or
+                    (action["status"] in {"EXECUTING", "UNCERTAIN"} and not action["resolved"]) for action in pending)
+                if unchanged and not cancelled:
                     return {"run_id": run_id, "investigation_id": case_id, "round_complete": False,
-                        "status": "WAITING_APPROVAL", "pending_action": pending}
+                        "status": pauses[0].value["status"], "pending_actions": pending}
             if snapshot.values and not snapshot.next and not pauses:
                 if not snapshot.values.get("round_complete"):
                     raise ledger.LedgerIntegrityError("checkpoint 已结束但调查推进尚未完成")

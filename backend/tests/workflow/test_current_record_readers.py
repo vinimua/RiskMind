@@ -20,7 +20,7 @@ def records():
 @pytest.mark.parametrize("index,reader", [(0, read_run_identity), (1, read_spec)])
 def test_current_record_can_be_read_and_input_digest_is_checked(index, reader):
     value = records()[index]
-    row = SimpleNamespace(schema_version=2, payload=canonical_json(value), input_digest=input_digest(value))
+    row = SimpleNamespace(schema_version=value.schema_version, payload=canonical_json(value), input_digest=input_digest(value))
     assert reader(row) == value
     row.input_digest = "f" * 64
     with pytest.raises(LedgerIntegrityError):
@@ -31,5 +31,5 @@ def test_current_record_can_be_read_and_input_digest_is_checked(index, reader):
 @pytest.mark.parametrize("reader", [read_run_identity, read_spec])
 def test_unsupported_record_version_is_rejected_before_payload_parsing(version, reader):
     row = SimpleNamespace(schema_version=version, payload="not JSON", input_digest="")
-    with pytest.raises(LedgerIntegrityError, match="仅支持 v2"):
+    with pytest.raises(LedgerIntegrityError, match="仅支持"):
         reader(row)

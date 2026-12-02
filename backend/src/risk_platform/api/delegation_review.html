@@ -11,7 +11,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}#notice{color:#943c18}small{colo
 </style>
 <h1>会话调查与回报</h1>
 <p>确认后后台执行；调查结果作为独立助手消息回到原会话。凭证仅保留在本页内存中。</p>
-<label>Bearer Token<input id="token" type="password" autocomplete="off"></label>
 <label>会话 ID（第一次发送可留空）<input id="conversation"></label>
 <label>新调查的模型 ID<input id="model"></label>
 <label>消息<textarea id="message" rows="3"></textarea></label>
@@ -22,7 +21,7 @@ const $ = id => document.getElementById(id);
 let timer;
 async function api(path, body) {
   const response = await fetch(path, {method:body === undefined ? 'GET' : 'POST',
-    headers:{Authorization:'Bearer '+$('token').value,'Content-Type':'application/json'},
+    headers:{'Content-Type':'application/json'},
     body:body === undefined ? undefined : JSON.stringify(body)});
   const value = await response.json();
   if (!response.ok) throw new Error(value.detail || '请求失败：'+response.status);

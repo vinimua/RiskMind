@@ -21,6 +21,7 @@ class TaskStatus(StrEnum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     PARTIAL = "PARTIAL"
+    CANCELLED = "CANCELLED"
 
 
 class UserQuery(BaseModel):

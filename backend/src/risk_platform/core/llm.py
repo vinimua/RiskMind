@@ -4,7 +4,7 @@ Read process environment only; no registry access, dotenv loading or implicit
 fallback to another provider. The composition caller owns the shared client.
 """
 import os
-from openai import OpenAI
+from openai import OpenAI, DefaultAsyncHttpxClient
 from langchain_openai import ChatOpenAI
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
@@ -44,8 +44,10 @@ def create_llm_agents():
     model = get_llm_model()
     client = create_llm_client()
     try:
+        # Celery phases close their own clients; LangChain's cached default transport must not be shared across phases.
         tool_model = ChatOpenAI(model=model, api_key=client.api_key, base_url=str(client.base_url),
-            root_client=client, client=client.chat.completions, timeout=120.0, max_retries=0)
+            root_client=client, client=client.chat.completions, timeout=120.0, max_retries=0,
+            http_async_client=DefaultAsyncHttpxClient())
         return ChatAgent(model, tool_model=tool_model), InvestigationAgent(client, model, tool_model=tool_model)
     except Exception:
         client.close()

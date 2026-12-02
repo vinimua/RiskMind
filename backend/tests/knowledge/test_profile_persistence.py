@@ -69,7 +69,8 @@ def sessions():
     def foreign_keys(connection, _):
         connection.execute("PRAGMA foreign_keys=ON")
 
-    Base.metadata.create_all(engine)
+    # 本夹具只验收知识表，避免导入顺序把其他模块的半套映射带入 SQLite。
+    Base.metadata.create_all(engine, tables=[table for name, table in Base.metadata.tables.items() if name.startswith("knowledge_")])
     yield lambda: AsyncFacade(engine)
     engine.dispose()
 
