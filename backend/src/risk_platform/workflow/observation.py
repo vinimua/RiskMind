@@ -38,6 +38,12 @@ class ObservationContract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class ObservationReply(ObservationContract):
+    finish_reason: str | None
+    calls: list[dict]
+    reasoning_content: str | None = None
+
+
 class ObservationSource(ObservationContract):
     execution_id: _NonBlankString
     context_id: _NonBlankString
@@ -180,34 +186,6 @@ def summarize_executions(results):
     return tuple(summaries), tuple(gaps)
 
 
-def build_observation_input(plan, results, *, planning_input=None, previous_observations=(), available_capabilities=()):
-    """只向解释模型提供本轮任务与实际知识/错误，不提供授权器和操作者身份。"""
-    return {
-        "original_input": planning_input.model_dump(mode="json") if planning_input is not None else None,
-        "previous_observations": [o.model_dump(mode="json") for o in previous_observations],
-        "available_capabilities": list(available_capabilities),
-        "goal": plan.goal,
-        "tasks": [{"task_id": t.task_id, "objective": t.objective, "expected_result": t.expected_result}
-                  for t in plan.tasks],
-        "executions": project_tool_results(results),
-        "output_schema": ObservationDraft.model_json_schema(),
-    }
-
-
-# max_tokens=8192,       # 整份工具结果区的预算
-# context_tokens=2048,   # 每个知识片段的预算
-# `project_tool_results` 意思是：**从完整工具结果中，选出本次要发给模型的内容。**
-# ```text
-# 完整工具结果 results
-#   包含状态、时间、请求、索引信息、全部知识正文……
-#     ↓
-# project_tool_results()
-#   整理字段，按 token 预算选择正文
-#     ↓
-# 给 Observation 模型看的执行结果列表
-# ```
-# 它**不执行工具、不生成结论、不修改数据库结果**。
-
 class ResultRangeError(ValueError):
     """模型给出的分页范围不存在；与账本损坏、协议错误分别处理。"""
 
@@ -215,9 +193,8 @@ class ResultRangeError(ValueError):
 def result_page(result, *, start_item=0, max_tokens=3000):
     """分页读取已提交结果的完整项，保留状态；调用方负责案件和工具权限。"""
     from risk_platform.execution.tools import tool_definition
-    from risk_platform.core.token_budget import request_tokens
     summary = summarize_executions([result])[0][0]
-    page = dict(execution_id=result.execution_id, status=result.status.value,
+    page = dict(execution_id=result.execution_id, tool_name=result.tool_name, status=result.status.value,
                 outcome=summary.outcome, start_item=start_item, items=[])
     units = []
     if result.payload is not None:
@@ -232,6 +209,11 @@ def result_page(result, *, start_item=0, max_tokens=3000):
             raise ObservationIntegrityError("结果项引用身份无效")
     if result.error is not None:
         page["error"] = result.error.model_dump(mode="json")
+    return page_items(page, units, start_item=start_item, max_tokens=max_tokens)
+
+
+def page_items(page, units, *, start_item, max_tokens):
+    from risk_platform.core.token_budget import request_tokens
     if start_item < 0 or start_item > len(units) or (start_item == len(units) and start_item != 0):
         raise ResultRangeError("结果项范围不存在")
     end = start_item
@@ -250,13 +232,14 @@ def result_page(result, *, start_item=0, max_tokens=3000):
 
 
 def project_tool_results(results, *, max_tokens=TOOL_OBSERVATION_TOKENS,
-                         context_tokens=TOOL_CONTEXT_TOKENS):
+                         context_tokens=TOOL_CONTEXT_TOKENS, include_reference_schema=True):
     """给解释模型的结果投影；不修改执行事实、不生成第二份持久化结果。
 把完整工具结果整理成一份 token 预算内、供 Observation 模型阅读的数据副本。
     所有执行状态必须保留。正文按工具提供的完整结果项选择，来源与正文一起保留，
     不按字符截断引文；省略只表示预算限制，不能被模型解释成零命中。
     """
-    if type(max_tokens) is not int or type(context_tokens) is not int or min(max_tokens, context_tokens) <= 0:
+    if (max_tokens is not None and (type(max_tokens) is not int or max_tokens <= 0)
+            or type(context_tokens) is not int or context_tokens <= 0):
         raise ValueError("工具观察 token 预算必须为正整数")
 
     def cost(value):
@@ -282,11 +265,17 @@ def project_tool_results(results, *, max_tokens=TOOL_OBSERVATION_TOKENS,
             if any(not isinstance(identity, str) or not identity.strip() for identity in ids) or len(set(ids)) != len(ids):
                 raise ObservationIntegrityError("Duplicate result item identities")
             item["omitted_items"] = len(units)
-            item["reference_schema"] = definition.reference_model.model_json_schema()
+            if include_reference_schema:
+                item["reference_schema"] = definition.reference_model.model_json_schema()
         elif result.error is not None:
             item["error"] = result.error.model_dump(mode="json")
         projected.append(item)
         candidates.append(units)
+    # 子任务按完整模型请求分页，不套用 Observation 的单项和总量限制。
+    if max_tokens is None:
+        for item, units in zip(projected, candidates, strict=True):
+            item.update(items=units, omitted_items=0)
+        return projected
     if cost(projected) > max_tokens:
         raise ContextBudgetExceeded("Execution metadata exceeds token budget")
     for units, item in zip(candidates, projected, strict=True):
@@ -332,8 +321,12 @@ def validate_observation_draft(draft: ObservationDraft, results):
     return draft
 
 
-def complete_observation(results, draft):
-    draft = validate_observation_draft(draft, results)
+def historical_ids(observation):
+    return {s.execution_id for f in observation.findings for s in f.sources} - set(observation.execution_refs)
+
+
+def complete_observation(results, draft, *, historical_results=()):
+    draft = validate_observation_draft(draft, [*results, *historical_results])
     summaries, _ = summarize_executions(results)
     return RoundObservation(
         observation_id="obs-" + uuid4().hex, created_at=datetime.now(timezone.utc), status="SUCCEEDED",

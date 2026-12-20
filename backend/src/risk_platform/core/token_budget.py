@@ -44,8 +44,24 @@ def request_tokens(messages, tools=()) -> int:
     ], "tools": list(tools)}, ensure_ascii=False))
 
 
+def fit_tool_batches(messages, batches, *, max_tokens, measure):
+    """逐批试算完整请求，只有实际减少 Token 才移出正文。"""
+    projected = list(messages)
+    size = measure(projected)
+    for replacements in batches:
+        if size <= max_tokens:
+            break
+        trial = projected.copy()
+        for index, message in replacements.items():
+            trial[index] = message
+        cost = measure(trial)
+        if cost < size:
+            projected, size = trial, cost
+    return projected
+
+
 def project_read_messages(messages, *, max_tokens, source_fields, tools=(), keep_recent=1,
-                          body_fields=("content", "items", "turns"), omitted_call_ids=()):
+                          body_fields=("content", "items", "turns"), omitted_call_ids=(), whole_batches=False, measure=None):
     """只移出已完成的旧只读正文，保留请求配对与真实定位；不改持久原文。"""
     projected = list(messages)
     reads = []
@@ -56,7 +72,7 @@ def project_read_messages(messages, *, max_tokens, source_fields, tools=(), keep
         if role in {"assistant", "ai"}:
             group = index
             calls = message.get("tool_calls", []) if isinstance(message, dict) else message.tool_calls
-            requests.update({c["id"]:c.get("function", {}).get("name") or c.get("name") for c in calls})
+            requests = {c["id"]:c.get("function", {}).get("name") or c.get("name") for c in calls}
         if role != "tool":
             continue
         content = message.get("content") if isinstance(message, dict) else message.content
@@ -76,17 +92,23 @@ def project_read_messages(messages, *, max_tokens, source_fields, tools=(), keep
         reads.append((index, reference, group, call_id))
     groups = list(dict.fromkeys(group for _, _, group, _ in reads))
     protected = set(groups[-keep_recent:]) if keep_recent else set()
+    batches = {}
     for index, reference, group, call_id in reads:
         if group in protected:
             continue
-        if call_id not in omitted_call_ids and request_tokens(projected, tools) <= max_tokens:
+        if not whole_batches and call_id not in omitted_call_ids and request_tokens(projected, tools) <= max_tokens:
             continue
         content = json.dumps(reference | dict(body_omitted=True,
             recovery="如需原文，使用原读取工具及参数补读；此处不代表资料为空"), ensure_ascii=False)
         old = projected[index]
         replacement = dict(old, content=content) if isinstance(old, dict) else old.model_copy(update={"content":content})
-        if request_tokens([replacement]) < request_tokens([old]):
+        if whole_batches:
+            batches.setdefault(group, {})[index] = replacement
+        elif request_tokens([replacement]) < request_tokens([old]):
             projected[index] = replacement
+    if whole_batches:
+        return fit_tool_batches(messages, batches.values(), max_tokens=max_tokens,
+                                measure=measure or (lambda view: request_tokens(view, tools)))
     return projected
 
 

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from risk_platform.workflow.contracts import CapabilityType, TaskStatus
 from risk_platform.workflow.observation import (
-    ObservationDraft, summarize_executions, validate_observation_draft, validate_round_inputs,
+    ObservationDraft, historical_ids, summarize_executions, validate_observation_draft, validate_round_inputs,
 )
 from .contracts import (
     AcceptedPlan, AttemptStatus, Identity, InvestigationRecord,
@@ -109,7 +109,7 @@ async def register_operation(session: AsyncSession, value: AgentOperationInput,
         formal = next(t for t in accepted.plan.tasks if t.task_id == value.task_id)
         if set(value.tool_limits) - set(formal.agent_definition.tools):
             raise LedgerIntegrityError("步骤工具超出正式执行者定义")
-    if value.operation_type == OperationType.OBSERVATION:
+    if value.operation_type in (OperationType.OBSERVATION, OperationType.OBSERVATION_MODEL):
         await _observation_results(session, value)
     key = operation_key(value)
     TypeAdapter(Identity).validate_python(created_by)
@@ -184,6 +184,53 @@ async def settle_attempt(session: AsyncSession, attempt_id: str, status: Attempt
     row.ended_at = max(datetime.now(timezone.utc), row.started_at)
     await session.flush()
     return row
+
+
+async def prior_executions(session, operation, execution_ids):
+    """只接受同案更早轮次中、推进记录所选正式观察实际关联的执行。"""
+    from .contracts import RoundProgression
+    from .models import RoundProgressionRow
+    from .recovery_models import InvestigationRunSelectionRow
+    ids = set(execution_ids)
+    if not ids:
+        return []
+    current = _read(await session.get(RoundRow, operation.round_id), RoundRecord)
+    if current.investigation_id != operation.investigation_id:
+        raise LedgerIntegrityError("观察轮次不属于本案")
+    rows = await session.execute(select(ResultRow, OperationRow, RoundRow, RoundProgressionRow)
+        .join(OperationRow, OperationRow.operation_key == ResultRow.operation_key)
+        .join(RoundRow, RoundRow.round_id == OperationRow.round_id)
+        .join(RoundProgressionRow, RoundProgressionRow.source_round_id == RoundRow.round_id)
+        .where(ResultRow.execution_id.in_(ids), OperationRow.investigation_id == operation.investigation_id,
+               RoundRow.round_number < current.round_number))
+    sources = {}
+    approved = {}
+    for row, stage, round_row, progression in rows:
+        origin = read_operation(stage)
+        prior = _read(round_row, RoundRecord)
+        link = _read(progression, RoundProgression)
+        if prior.round_id not in approved:
+            chosen = await session.get(ResultRow, link.observation_result_id)
+            selected = await session.get(InvestigationRunSelectionRow, (link.source_run_id, chosen.operation_key))
+            observed = read_operation(await session.get(OperationRow, chosen.operation_key))
+            if (selected is None or selected.result_id != chosen.result_id or
+                    observed.operation_type != OperationType.OBSERVATION or
+                    observed.round_id != prior.round_id or link.source_round_id != prior.round_id or
+                    observed.investigation_id != current.investigation_id or
+                    link.investigation_id != current.investigation_id):
+                raise LedgerIntegrityError("历史观察不是本案已选正式结果")
+            approved[prior.round_id] = observed
+        observed = approved[prior.round_id]
+        result = read_artifact(row).execution
+        if (origin.operation_type != OperationType.TOOL_EXECUTION or origin.plan_id != observed.plan_id
+                or origin.round_id != prior.round_id or origin.investigation_id != current.investigation_id
+                or result is None or result.task_id != origin.task_id or result.execution_id != row.execution_id
+                or result.execution_id not in observed.execution_refs):
+            raise LedgerIntegrityError("历史执行与正式任务或观察不符")
+        sources[result.execution_id] = (prior, result)
+    if sources.keys() != ids:
+        raise LedgerIntegrityError("历史执行不在本案已完成轮次范围")
+    return list(sources.values())
 
 
 async def _observation_results(session, operation):
@@ -270,6 +317,10 @@ async def task_execution_results(session, operation, *, inherited_results=None):
 
 
 async def _validate_artifact(session, operation, artifact):
+    if operation.operation_type == OperationType.OBSERVATION_MODEL:
+        from risk_platform.workflow.observation import ObservationReply
+        ObservationReply.model_validate(artifact.message)
+        return
     if operation.operation_type == OperationType.AGENT_CONTEXT:
         from risk_platform.workflow.subagent_context import validate_context
         validate_context(artifact.context)
@@ -327,10 +378,11 @@ async def _validate_artifact(session, operation, artifact):
         if observation.execution_summaries != summaries:
             raise LedgerIntegrityError("解释系统摘要与真实执行记录不一致")
         if observation.status == "SUCCEEDED":
+            historical = await prior_executions(session, operation, historical_ids(observation))
             validate_observation_draft(ObservationDraft(
                 findings=observation.findings, unresolved_questions=observation.unresolved_questions,
                 action=observation.action, stop_reason=observation.stop_reason,
-            ), results)
+            ), [*results, *(result for _, result in historical)])
 
 
 

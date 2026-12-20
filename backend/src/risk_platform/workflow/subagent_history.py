@@ -13,6 +13,7 @@ from risk_platform.workflow.persistence.contracts import AcceptedPlan, RoundReco
 from risk_platform.workflow.persistence.models import AcceptedPlanRow, OperationRow, PlanTaskRow, ResultRow, RoundRow, TaskControlRow
 from risk_platform.workflow.persistence.recovery_models import InvestigationRunRow, InvestigationRunSelectionRow
 from risk_platform.workflow.observation import project_tool_results
+from risk_platform.workflow.subagent_context import separate_progress
 
 # 检查本地权限、读取历史
 #     ↓
@@ -162,7 +163,11 @@ async def history_messages(session, history):
             artifact = models.get(f"model-{index}")
             if artifact is None:
                 raise ledger.LedgerIntegrityError("子 Agent 历史缺少已提交模型步骤")
-            response = AIMessage.model_validate(artifact.message)
+            # 历史任务已有正式结果，保留业务调用，临时笔记仅用于原任务内部。
+            response = separate_progress(AIMessage.model_validate(artifact.message), None)
+            # 提交和纠错属于模型步骤，续接时只展示正式结果。
+            if any(c["name"] == "submit_task_result" for c in response.tool_calls):
+                continue
             if response.tool_calls:
                 read = models.get(f"read-{index}")
                 if read is not None:
@@ -187,7 +192,7 @@ async def history_messages(session, history):
                 for item, tool in zip(response.tool_calls, batch, strict=True):
                     if tool is None or tool.execution is None or item["name"] != tool.execution.tool_name:
                         raise ledger.LedgerIntegrityError("Incomplete historical tool batch")
-                    content = project_tool_results([tool.execution], max_tokens=5000)[0]
+                    content = project_tool_results([tool.execution], max_tokens=None, include_reference_schema=False)[0]
                     content["historical"] = True
                     messages.append(ToolMessage(tool_call_id=item["id"],
                         content=json.dumps(content, ensure_ascii=False)))

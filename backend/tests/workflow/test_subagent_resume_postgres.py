@@ -46,7 +46,7 @@ class ContinuingPlanner(Planner):
                 agent_definition=item["agent_definition"], agent_materials=tuple(item["agent_materials"])))
         return InvestigationPlan(goal="继续调查", tasks=tasks)
 
-    def observe_round(self, *args, **options):
+    async def observe_round(self, *args, **options):
         self.rounds += 1
         more = self.rounds == 1
         from risk_platform.execution.agent_contracts import AgentResult
@@ -300,9 +300,8 @@ def test_resume_rebuilds_parallel_batch_and_cites_both_sources(database, monkeyp
                 source_ids.extend(page["execution_id"] for page in pages)
                 findings = [dict(statement="Historical material",
                     sources=[page["items"][0]["source_id"] for page in pages])]
-            return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=findings,
-                unresolved_questions=[], stop_reason="done")),
-                response_metadata={"finish_reason": "stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED", findings=findings,
+                unresolved_questions=[], stop_reason="done"))], response_metadata={"finish_reason":"tool_calls"})
 
     agent.tool_model = BatchModel()
 

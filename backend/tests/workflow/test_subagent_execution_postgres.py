@@ -48,8 +48,7 @@ class Model:
         count = sum(m.type == "tool" for m in messages)
         usage = {"input_tokens":100,"output_tokens":50,"total_tokens":150}
         if count >= 2:
-            return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="已完成")),
-                response_metadata={"finish_reason":"stop"}, usage_metadata=usage)
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="已完成"))], response_metadata={"finish_reason":"tool_calls"}, usage_metadata=usage)
         if "knowledge_search" in names:
             name, args = "knowledge_search", {"query":"query-"+str(count),"top_k":1}
         elif len(names) == 1:
@@ -78,7 +77,7 @@ class Planner:
         return InvestigationPlan(goal="调查",tasks=[InvestigationTask(task_id=name,objective="调查 "+name,
             expected_result="明确缺口",agent_name=name,agent_definition=d) for name,d in self.definitions.items()])
 
-    def observe_round(self, *args, **options):
+    async def observe_round(self, *args, **options):
         assert options["agent_results"]
         return ObservationDraft(findings=(),unresolved_questions=(),action="STOP",stop_reason="本轮结束")
 
@@ -345,6 +344,7 @@ def test_current_ledger_is_immutable_and_read_permissions_are_rechecked(database
 
 @pytest.mark.parametrize("content,finish,reason", [
     ("invalid JSON", "stop", "INVALID_MODEL_RESULT"),
+    ("mixed", "tool_calls", "INVALID_MODEL_TOOL_CALL"),
     ("{}", "length", "INVALID_MODEL_RESULT"),
     ('{"status":"COMPLETED","findings":[{"statement":"不可信结论","sources":'
      '["S999"]}],'
@@ -357,6 +357,14 @@ def test_invalid_final_answer_becomes_stable_failed_task(database, monkeypatch, 
     requests = []
     async def invalid(*args, **kwargs):
         requests.append(1)
+        if content == "mixed":
+            return AIMessage(content="", tool_calls=[
+                dict(id="search", name="knowledge_search", args=dict(query="never", top_k=1)),
+                dict(id="submit", name="submit_task_result", args={})],
+                response_metadata={"finish_reason":finish})
+        if reason == "UNSEEN_RESULT_REFERENCE":
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=json.loads(content))],
+                             response_metadata={"finish_reason":"tool_calls"})
         return AIMessage(content=content, response_metadata={"finish_reason":finish})
     agent.tool_model.ainvoke = invalid
     async def scenario():
@@ -374,7 +382,7 @@ def test_invalid_final_answer_becomes_stable_failed_task(database, monkeypatch, 
 
 
 @pytest.mark.parametrize("repair", ["valid", "extra-field", "tool-call"])
-def test_invalid_final_schema_gets_one_tool_free_repair(database, monkeypatch, repair):
+def test_invalid_final_schema_gets_one_submission_only_repair(database, monkeypatch, repair):
     agent = Planner()
     agent.definitions = {"knowledge": agent.definitions["knowledge"]}
     retrieval(monkeypatch, agent)
@@ -383,6 +391,12 @@ def test_invalid_final_schema_gets_one_tool_free_repair(database, monkeypatch, r
     original_invoke = agent.tool_model.ainvoke
 
     def bind(tools, **options):
+        submit = tools[-1]["function"]
+        assert submit["name"] == "submit_task_result"
+        assert set(submit["parameters"]["required"]) == {"status","findings","unresolved_questions","stop_reason"}
+        assert "task_progress" not in submit["parameters"]["properties"]
+        if options["tool_choice"] == "submit_task_result":
+            assert len(tools) == 1
         tool_choices.append(options["tool_choice"])
         return original_bind(tools, **options)
 
@@ -396,7 +410,7 @@ def test_invalid_final_schema_gets_one_tool_free_repair(database, monkeypatch, r
         data = dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="完成")
         if len(requests) == 2 or repair == "extra-field":
             data["unexpected_field"] = "model supplied value"
-        return AIMessage(content=json.dumps(data), response_metadata={"finish_reason": "stop"})
+        return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=data)], response_metadata={"finish_reason":"tool_calls"})
 
     agent.tool_model.bind_tools = bind
     agent.tool_model.ainvoke = choose
@@ -415,7 +429,7 @@ def test_invalid_final_schema_gets_one_tool_free_repair(database, monkeypatch, r
                 assert outcome.stop_reason == {"valid": "完成", "extra-field": "INVALID_MODEL_RESULT",
                     "tool-call": "INVALID_MODEL_TOOL_CALL"}[repair]
                 assert outcome.tool_calls == 1
-            assert tool_choices == ["auto", "auto", "none"]
+            assert tool_choices == ["auto", "auto", "submit_task_result"]
             assert len(requests) == 3
             assert any("extra_forbidden" in message.content and "model supplied value" not in message.content
                 for message in requests[-1])
@@ -493,8 +507,7 @@ def test_metric_precondition_rejection_is_committed_and_model_can_correct_it(dat
         steps = [("query_model_metrics",valid),("list_metric_definitions",{"model_id":"M"}),("query_model_metrics",valid)] if missing_directory else [
             ("list_metric_definitions",{"model_id":"M"}),("query_model_metrics",valid | {"start_date":"2026-10-01"}),("query_model_metrics",valid)]
         if count == len(steps):
-            return AIMessage(content=json.dumps(dict(status="COMPLETED",findings=[],unresolved_questions=[],stop_reason="已纠正查询")),
-                response_metadata={"finish_reason":"stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED",findings=[],unresolved_questions=[],stop_reason="已纠正查询"))], response_metadata={"finish_reason":"tool_calls"})
         name,args = steps[count]
         return AIMessage(content="",tool_calls=[dict(id=f"call-{count}",name=name,args=args)],response_metadata={"finish_reason":"tool_calls"})
     agent.tool_model.ainvoke = choose
@@ -595,8 +608,7 @@ def test_replay_without_remote_data_survives_mcp_outage_but_data_still_requires_
     async def model(messages, **options):
         requests.append(1)
         if any(message.type == "tool" for message in messages):
-            return AIMessage(content=json.dumps(dict(status="PARTIAL",findings=[],unresolved_questions=["未取得案件指标事实"],stop_reason="结束本次查询")),
-                response_metadata={"finish_reason":"stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="PARTIAL",findings=[],unresolved_questions=["未取得案件指标事实"],stop_reason="结束本次查询"))], response_metadata={"finish_reason":"tool_calls"})
         name,args = ("list_metric_definitions",{"model_id":"M"}) if outcome == "SUCCEEDED" else (
             "query_model_metrics",dict(model_id="M",metric="PSI",definition_version="v1",start_date="2026-11-01",end_date="2026-11-02",group_by="all"))
         return AIMessage(content="",tool_calls=[dict(id="call-0",name=name,args=args)],response_metadata={"finish_reason":"tool_calls"})
@@ -664,8 +676,7 @@ def test_completed_checkpoint_rechecks_registered_remote_auth_without_reexecutin
     async def model(messages, **options):
         if directory_only and any(message.type == "tool" for message in messages):
             agent.tool_model.requests += 1
-            return AIMessage(content=json.dumps(dict(status="PARTIAL",findings=[],unresolved_questions=["只有口径元数据"],stop_reason="结束本次调查")),
-                response_metadata={"finish_reason":"stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="PARTIAL",findings=[],unresolved_questions=["只有口径元数据"],stop_reason="结束本次调查"))], response_metadata={"finish_reason":"tool_calls"})
         return await original_model(messages,**options)
     agent.tool_model.ainvoke = model
     async def scenario():
@@ -712,8 +723,7 @@ def test_definition_known_failure_is_committed_without_uncertain_attempt(databas
     async def model(messages,**options):
         requests.append(1)
         if any(message.type == "tool" for message in messages):
-            return AIMessage(content=json.dumps(dict(status="PARTIAL",findings=[],unresolved_questions=["口径读取失败"],stop_reason="结束调查")),
-                response_metadata={"finish_reason":"stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="PARTIAL",findings=[],unresolved_questions=["口径读取失败"],stop_reason="结束调查"))], response_metadata={"finish_reason":"tool_calls"})
         return AIMessage(content="",tool_calls=[dict(id="definitions",name="list_metric_definitions",args={"model_id":"M"})],
             response_metadata={"finish_reason":"tool_calls"})
     agent.tool_model.ainvoke = model
@@ -764,8 +774,8 @@ def test_parallel_knowledge_batch_preserves_order_and_reuses_commits(database, m
                 assert [body["status"] for body in bodies] == ["SUCCEEDED", "FAILED"]
             if mode == "invalid":
                 assert all(body["executed"] is False for body in bodies)
-            return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=[],
-                unresolved_questions=[], stop_reason="done")), response_metadata={"finish_reason": "stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED", findings=[],
+                unresolved_questions=[], stop_reason="done"))], response_metadata={"finish_reason":"tool_calls"})
 
     async def search(request, **kwargs):
         entered.append(request.query)
@@ -827,7 +837,7 @@ def test_two_agents_share_investigation_tool_slots(database, monkeypatch, mode):
     from risk_platform.workflow.tool_slots import ToolSlots
 
     class GapPlanner(Planner):
-        def observe_round(self, *args, **options):
+        async def observe_round(self, *args, **options):
             from risk_platform.execution.agent_contracts import AgentResult
             results = [AgentResult.model_validate(row) for row in options["agent_results"]]
             gaps = [f"{r.task_id}: {r.status}" for r in results if r.status in ("PARTIAL", "CANCELLED")]
@@ -869,8 +879,8 @@ def test_two_agents_share_investigation_tool_slots(database, monkeypatch, mode):
                     for i in range(2)], response_metadata={"finish_reason": "tool_calls"})
             assert [reply.tool_call_id for reply in replies] == ["call-0", "call-1"]
             failed = any(json.loads(reply.content)["status"] == "FAILED" for reply in replies)
-            return AIMessage(content=json.dumps(dict(status="PARTIAL" if failed else "COMPLETED", findings=[],
-                unresolved_questions=["Missing search result"] if failed else [], stop_reason="done")), response_metadata={"finish_reason": "stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="PARTIAL" if failed else "COMPLETED", findings=[],
+                unresolved_questions=["Missing search result"] if failed else [], stop_reason="done"))], response_metadata={"finish_reason":"tool_calls"})
 
     async def search(request, **options):
         nonlocal active, peak

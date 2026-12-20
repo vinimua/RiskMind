@@ -48,7 +48,7 @@ class NativePlanner(InvestigationAgent):
             for index, (name, arguments) in enumerate(zip(self.definitions, args, strict=True))])
         return SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=response)])
 
-    def observe_round(self, *args, **options):
+    async def observe_round(self, *args, **options):
         return ObservationDraft(findings=(), unresolved_questions=(), action="STOP", stop_reason="本轮完成")
 
 
@@ -186,8 +186,8 @@ def test_authorized_reference_can_be_read_without_repeating_source_tool(database
                 ref = source["investigation_context"]["task_parameters"]["execution_refs"][0]
                 return AIMessage(content="", tool_calls=[dict(id="read", name="read_execution_result",
                     args=dict(execution_id=ref, start_item=0))], response_metadata={"finish_reason": "tool_calls"})
-            return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=[], unresolved_questions=[],
-                stop_reason="已读取正式材料")), response_metadata={"finish_reason": "stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED", findings=[], unresolved_questions=[],
+                stop_reason="已读取正式材料"))], response_metadata={"finish_reason":"tool_calls"})
 
     async def scenario():
         async with resources(database, agent, setup=True) as (sessions, _, runner):
@@ -243,4 +243,59 @@ def test_invalid_batch_is_corrected_once_without_partial_execution(database, mon
                     assert not list(await session.scalars(select(AcceptedPlanRow)))
                     assert not list(await session.scalars(select(OperationRow)))
                     assert metrics.queries == 0 and agent.tool_model.requests == 0
+    asyncio.run(scenario())
+
+
+def test_observation_resumes_committed_read_without_repeating_model(database, monkeypatch):
+    calls = []
+
+    class Observer(NativePlanner):
+        observe_round = InvestigationAgent.observe_round
+
+        def respond(self, **options):
+            if options["tools"][0]["function"]["name"] != "submit_observation":
+                return super().respond(**options)
+            messages = options["messages"]
+            calls.append(messages)
+            if len(calls) == 1:
+                name = "read_execution_result"
+                args = dict(task_id=json.loads(messages[1]["content"])["tasks"][0]["task_id"])
+            else:
+                assert messages[-1]["role"] == "tool"
+                assert json.loads(messages[-1]["content"])["items"]
+                name = "submit_observation"
+                args = dict(findings=[], unresolved_questions=[], action="STOP", stop_reason="done")
+            reply = ChatCompletionMessage(role="assistant", content=None, tool_calls=[dict(
+                id=f"obs-{len(calls)}", type="function", function=dict(name=name, arguments=json.dumps(args)))])
+            return SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=reply)])
+
+    agent = Observer()
+    retrieval(monkeypatch, agent)
+    original = phase_execution._phase
+    interrupted = False
+
+    async def interrupt(sessions, invocation, value, *args, **kwargs):
+        nonlocal interrupted
+        result = await original(sessions, invocation, value, *args, **kwargs)
+        if value.step_id == "observe-0" and not interrupted:
+            interrupted = True
+            raise ProcessLost()
+        return result
+
+    monkeypatch.setattr(phase_execution, "_phase", interrupt)
+
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            runtime, metrics = await seed(sessions)
+            invocation = InvestigationInvocation(runtime=runtime)
+            with pytest.raises(ProcessLost):
+                await runner.ainvoke(context=invocation)
+            await runner.ainvoke(context=invocation)
+            await runner.ainvoke(context=invocation)
+            assert len(calls) == 2 and metrics.queries == 1
+            async with sessions() as session:
+                rows = await session.scalars(select(ResultRow).join(OperationRow,
+                    ResultRow.operation_key == OperationRow.operation_key).where(OperationRow.operation_type == "OBSERVATION"))
+                assert ledger.read_artifact(rows.one()).observation.stop_reason == "done"
+
     asyncio.run(scenario())

@@ -50,8 +50,8 @@ def test_three_rounds_only_compact_under_pressure(database, monkeypatch, tight):
     from risk_platform.workflow.contracts import InvestigationPlan, InvestigationTask
     produced, payloads = [], []
     compact = investigation_memory.compact_round
-    def track(*args):
-        record = compact(*args)
+    def track(*args, **kwargs):
+        record = compact(*args, **kwargs)
         produced.append(record)
         return record
 
@@ -67,10 +67,10 @@ def test_three_rounds_only_compact_under_pressure(database, monkeypatch, tight):
                 task_id=f"NEXT{len(payloads)}", objective="调查历史记录", agent_name="knowledge",
                 agent_definition=self.definition, expected_result="线索"*120)])
 
-        def observe_round(self, *args, **kwargs):
+        async def observe_round(self, *args, **kwargs):
             if len(payloads) < 2:
                 return ObservationDraft(findings=(), unresolved_questions=("待核实",), action="CONTINUE")
-            return super().observe_round(*args, **kwargs)
+            return await super().observe_round(*args, **kwargs)
 
     agent = Planner()
     retrieval(monkeypatch, agent)
@@ -97,4 +97,90 @@ def test_three_rounds_only_compact_under_pressure(database, monkeypatch, tight):
                 assert not (await session.scalars(select(CaseMemoryRow))).all()
                 assert not (await session.scalars(select(ContextSnapshotRow))).all()
                 assert len((await session.scalars(select(ResultRow).where(ResultRow.observation_id.is_not(None)))).all()) == 3
+    asyncio.run(scenario())
+
+
+def test_observation_prior_evidence_scope_and_replay(database, monkeypatch):
+    from types import SimpleNamespace
+    from openai.types.chat import ChatCompletionMessage
+    from risk_platform.agents.investigation import InvestigationAgent
+    from risk_platform.workflow.contracts import InvestigationPlan, InvestigationTask
+    from risk_platform.workflow import phase_execution, access
+    from risk_platform.workflow.persistence.models import OperationRow
+    from workflow_runner_support import ProcessLost
+
+    calls = []
+    class Planner(Agent):
+        observe_round = InvestigationAgent.observe_round
+
+        def initial_plan(self, source, **kwargs):
+            return InvestigationPlan(goal="verify", tasks=[InvestigationTask(task_id="T0",
+                objective="check", agent_name="knowledge", agent_definition=self.definition,
+                expected_result="evidence")])
+
+        def respond(self, **request):
+            messages = request["messages"]
+            data = json.loads(messages[1]["content"])
+            calls.append(data)
+            name = "submit_observation"
+            if not data["previous_observations"]:
+                args = dict(findings=[], unresolved_questions=["verify"], action="CONTINUE")
+            elif len(messages) == 2:
+                old = data["previous_observations"][0]
+                assert old["round_id"] == "R" and old["source_id"]
+                name = "read_execution_result"
+                args = dict(execution_id=old["task_refs"][0]["execution_ids"][0])
+            else:
+                page = json.loads(messages[-1]["content"])
+                assert page["round_id"] == "R"
+                item = page["items"][0]
+                source = dict(execution_id=page["execution_id"], context_id=item["reference_id"],
+                              source=item["sources"][0], quote=item["content"])
+                args = dict(findings=[dict(statement="verified", sources=[source])],
+                            unresolved_questions=[], action="STOP", stop_reason="done")
+            reply = ChatCompletionMessage(role="assistant", content=None, tool_calls=[dict(
+                id=f"call-{len(calls)}", type="function", function=dict(name=name, arguments=json.dumps(args)))])
+            return SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=reply)])
+
+    agent = Planner()
+    agent.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=agent.respond)))
+    retrieval(monkeypatch, agent)
+    original = phase_execution._phase
+    interrupted = False
+
+    async def interrupt(sessions, invocation, value, *args, **kwargs):
+        nonlocal interrupted
+        result = await original(sessions, invocation, value, *args, **kwargs)
+        if value.step_id == "observe-0" and value.round_id != "R" and not interrupted:
+            interrupted = True
+            raise ProcessLost()
+        return result
+
+    monkeypatch.setattr(phase_execution, "_phase", interrupt)
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            await seed(sessions, count=1)
+            runtime = await context(sessions)
+            invocation = InvestigationInvocation(runtime=runtime)
+            with pytest.raises(ProcessLost):
+                await runner.ainvoke(plan_id="P", context=invocation)
+            final = await runner.ainvoke(plan_id="P", context=invocation)
+            assert len(calls) == 3
+            observation = final["observation"]
+            assert observation.status == "SUCCEEDED", observation
+            prior_id = observation.findings[0].sources[0].execution_id
+            assert prior_id not in observation.execution_refs
+            await runner.ainvoke(plan_id="P", context=invocation)
+            assert len(calls) == 3
+            async with sessions() as session:
+                row = await session.scalar(select(OperationRow).where(
+                    OperationRow.operation_type == "OBSERVATION", OperationRow.round_id != "R"))
+                operation = ledger.read_operation(row)
+                with pytest.raises(ledger.LedgerIntegrityError):
+                    await ledger.prior_executions(session, operation, observation.execution_refs)
+                with pytest.raises(ledger.LedgerIntegrityError):
+                    await ledger.prior_executions(session, operation.model_copy(update={"investigation_id":"other"}), [prior_id])
+                denied = replace(runtime, authorize_resource=lambda *_: False)
+                with pytest.raises(InvestigationAccessError):
+                    await access.authorized_prior_results(session, operation, denied, [prior_id])
     asyncio.run(scenario())

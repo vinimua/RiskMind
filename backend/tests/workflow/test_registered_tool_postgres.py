@@ -102,7 +102,7 @@ class Agent:
         self.events.append("query")
         return tools.ToolCall("test_numeric_read", Args(dataset="dataset-v1"))
 
-    def observe_round(self, plan, results, **kwargs):
+    async def observe_round(self, plan, results, **kwargs):
         self.events.append("observation")
         assert project_tool_results(results)[0]["items"][0]["content"]["value"] == 0.31
         return ObservationDraft(findings=[dict(statement="Test dataset value is 0.31; not a root-cause conclusion",
@@ -132,7 +132,7 @@ def test_numeric_tool_uses_registered_result_and_observation_contracts(monkeypat
         state.update(await nodes.observation(state, investigation_agent=Agent(events), runtime_context=runtime, observation_phase=run_phase))
         assert state["observation"].status == "SUCCEEDED"
         assert state["observation"].knowledge_scope == "TOOL_RESULTS_ONLY"
-        bad = Agent(events).observe_round(None, state["task_execution_results"])
+        bad = await Agent(events).observe_round(None, state["task_execution_results"])
         bad.findings[0].sources[0].reference["value"] = 999
         with pytest.raises(ValueError):
             complete_observation(state["task_execution_results"], bad)
@@ -215,6 +215,7 @@ def test_observation_drives_successor_and_recovers_transition(database, monkeypa
                 yield replace(claim, max_tasks=3)
         monkeypatch.setattr(runner_module, "_claim", limited_claim)
     class LoopAgent(Agent):
+        definitions = {"knowledge": knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)})}
         from pathlib import Path
         from risk_platform.agents import investigation as agent_module
         from risk_platform.agents.skills import SkillDirectory
@@ -222,12 +223,12 @@ def test_observation_drives_successor_and_recovers_transition(database, monkeypa
         def initial_plan(self, source, **kwargs):
             events.append("plan-next")
             assert kwargs["previous_observations"][0].unresolved_questions == ("Q2", "Q3")
-            assert kwargs["previous_tasks"][0]["status"] == "SUCCEEDED"
+            assert kwargs["previous_tasks"][0]["status"] == "COMPLETED"
             return InvestigationPlan(goal="Resolve Q2 and Q3", tasks=[
                 InvestigationTask(task_id="T" + str(len(kwargs["previous_observations"])) + "-2", objective="Resolve Q2", expected_result="Value", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)})),
                 InvestigationTask(task_id="T" + str(len(kwargs["previous_observations"])) + "-3", objective="Resolve Q3", expected_result="Value", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)}))])
-        def observe_round(self, plan, results, **kwargs):
-            draft = super().observe_round(plan, results, **kwargs)
+        async def observe_round(self, plan, results, **kwargs):
+            draft = await super().observe_round(plan, results, **kwargs)
             if results[0].task_id == "T" or interrupt_transition in ("budget", "task_budget"):
                 return draft.model_copy(update=dict(action="CONTINUE", stop_reason=None, unresolved_questions=("Q2", "Q3")))
             assert kwargs["previous_observations"][0].unresolved_questions == ("Q2", "Q3")
@@ -296,7 +297,9 @@ def test_observation_drives_successor_and_recovers_transition(database, monkeypa
             async with sessions() as session:
                 assert len(list(await session.scalars(select(RoundRow)))) == (3 if interrupt_transition == "budget" else 2)
                 assert len(list(await session.scalars(select(RoundProgressionRow)))) == (3 if interrupt_transition == "budget" else 2)
-                assert len(list(await session.scalars(select(ResultRow)))) == (13 if interrupt_transition == "budget" else 8)
+                formal = select(ResultRow).join(OperationRow, ResultRow.operation_key == OperationRow.operation_key).where(
+                    OperationRow.operation_type.in_(["AGENT_RESULT", "TOOL_EXECUTION", "OBSERVATION"]))
+                assert len(list(await session.scalars(formal))) == (13 if interrupt_transition == "budget" else 8)
                 from risk_platform.workflow.persistence.recovery_models import InvestigationRunRow
                 from risk_platform.workflow.persistence.models import AcceptedPlanRow
                 final_run = await session.get(InvestigationRunRow, result["run_id"])

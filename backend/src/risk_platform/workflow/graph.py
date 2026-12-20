@@ -60,6 +60,8 @@ def build_investigation_graph(
                                                            call=call, model_name=investigation_agent.model,
                                                            skill_materials=skill_materials),
                                  previous_observations=material.get("previous_observations", ()),
+                                 previous_tasks=material.get("previous_tasks", ()),
+                                 observation_sources=material.get("observation_sources"),
                                  skill_materials=skill_materials)
         update.update(await planning.advance_round(state | update, call, root, sessions=session_factory))
         return to_checkpoint_data(update)

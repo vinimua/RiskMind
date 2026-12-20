@@ -34,7 +34,7 @@ class Agent(BaseAgent):
             raise ProcessLost("指标定义已保存，模型返回前进程退出")
         return ToolCall("query_model_metrics", query())
 
-    def observe_round(self, *args, **kwargs):
+    async def observe_round(self, *args, **kwargs):
         return ObservationDraft(findings=(), unresolved_questions=(), action="STOP", stop_reason="测试资料不作生产结论")
 
 

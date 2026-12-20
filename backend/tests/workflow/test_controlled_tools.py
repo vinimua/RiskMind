@@ -1,5 +1,5 @@
 """真实 PostgreSQL/检查点验收；两个不同的操作共用审批和恢复路径。"""
-from agent_test_support import knowledge_definition
+from agent_test_support import knowledge_definition, SingleToolModel
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -75,10 +75,8 @@ class Agent:
     model = "test-only"
     def __init__(self, name, events):
         self.name, self.events = name, events
-    def formulate_tool_call(self, task, *_, **__):
-        self.events.append("query")
-        return tools.ToolCall(self.name, {"target": "test"})
-    def observe_round(self, plan, results, **kwargs):
+        self.tool_model = SingleToolModel(name, {"target":"test"}, events)
+    async def observe_round(self, plan, results, **kwargs):
         from risk_platform.workflow.observation import ObservationDraft
         self.events.append("observe")
         return ObservationDraft(findings=[], unresolved_questions=["No root cause evidence"],
@@ -98,7 +96,7 @@ def test_approval_pauses_releases_lock_and_resumes_exactly_once(database, monkey
     install(monkeypatch, events, remote, name)
     async def scenario():
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
-            await seed(sessions, count=1)
+            await seed(sessions, definition=knowledge_definition().model_copy(update={"tools": (name,)}), count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
             first = await runner.ainvoke(plan_id="P", context=call)
             assert first["status"] == "WAITING_APPROVAL" and events == ["query"]
@@ -128,7 +126,7 @@ def test_controlled_action_failure_and_recovery(database, monkeypatch, mode):
     install(monkeypatch, events, remote, name)
     async def scenario():
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
-            await seed(sessions, count=1)
+            await seed(sessions, definition=knowledge_definition().model_copy(update={"tools": (name,)}), count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
             pending = (await runner.ainvoke(plan_id="P", context=call))["pending_actions"][0]
             action_id, digest = pending["action_id"], pending["digest"]
@@ -191,7 +189,7 @@ def test_http_confirmation_uses_saved_material_and_same_runner(database, monkeyp
     install(monkeypatch, events, remote, name)
     async def scenario():
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
-            await seed(sessions, count=1)
+            await seed(sessions, definition=knowledge_definition().model_copy(update={"tools": (name,)}), count=1)
             trusted = await runtime(sessions, name, permissions)
             pending = (await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=trusted)))["pending_actions"][0]
             services = EntryServices(sessions=sessions, runner=runner, chat_agent=None,
@@ -224,18 +222,19 @@ def test_report_export_uses_committed_observation_and_download_authorization(dat
     class ReportAgent(KnowledgeAgent):
         def initial_plan(self, source, **kwargs):
             return InvestigationPlan(goal="Export committed findings", tasks=[InvestigationTask(
-                task_id="EXPORT", objective="Export investigation report", expected_result="Markdown report", agent_name="knowledge", agent_definition=knowledge_definition())])
-        def formulate_tool_call(self, task, *args, **kwargs):
-            if task.task_id == "EXPORT":
-                self.events.append("query:EXPORT")
-                return tools.ToolCall("export_investigation_report", {"investigation_id": "I"})
-            return super().formulate_tool_call(task, *args, **kwargs)
-        def observe_round(self, plan, results, **kwargs):
+                task_id="EXPORT", objective="Export investigation report", expected_result="Markdown report", agent_name="knowledge", agent_definition=self.definition)])
+        async def observe_round(self, plan, results, **kwargs):
             from risk_platform.workflow.observation import ObservationDraft
             if results[0].task_id == "EXPORT":
                 return ObservationDraft(findings=[], unresolved_questions=[], action="STOP", stop_reason="Report exported")
-            return super().observe_round(plan, results, **kwargs).model_copy(update={
-                "action": "CONTINUE", "stop_reason": None, "unresolved_questions": ("Export the committed report",)})
+            self.definition = knowledge_definition().model_copy(update={"tools": ("export_investigation_report",)})
+            self.definitions = {"knowledge": self.definition}
+            self.tool_model = SingleToolModel("export_investigation_report", {"investigation_id":"I"}, self.events)
+            page = results[0].payload.resolved.contexts[0]
+            return ObservationDraft(findings=[dict(statement="Historical knowledge requires current evidence",
+                sources=[dict(execution_id=results[0].execution_id, context_id=page.context_id,
+                              source=page.supporting_hits[0].source, quote=page.content)])],
+                action="CONTINUE", unresolved_questions=["Export the committed report"])
     agent = ReportAgent()
     retrieval(monkeypatch, agent)
     permissions = {}
@@ -254,6 +253,7 @@ def test_report_export_uses_committed_observation_and_download_authorization(dat
             assert first["status"] == "WAITING_APPROVAL" and not list(tmp_path.iterdir())
             pending = first["pending_actions"][0]
             assert pending["material"]["observation_ids"] and "Historical knowledge" in pending["material"]["markdown"]
+            assert "Evidence execution:" in pending["material"]["markdown"]
             def bound_tools(*_):
                 if permissions.get("restrict_knowledge"):
                     knowledge = trusted.tools[0]
@@ -290,7 +290,7 @@ def test_uncertain_action_requires_authorized_evidence_or_external_verification(
     install(monkeypatch, events, remote, name)
     async def scenario():
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
-            await seed(sessions, count=1)
+            await seed(sessions, definition=knowledge_definition().model_copy(update={"tools": (name,)}), count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
             pending = (await runner.ainvoke(plan_id="P", context=call))["pending_actions"][0]
             action_id = pending["action_id"]
@@ -312,6 +312,7 @@ def test_uncertain_action_requires_authorized_evidence_or_external_verification(
                 await actions.resolve(sessions, action_id, actor="A", authorize=call.runtime.authorize_resource, resolution=resolution)
             else:
                 remote["unknown"] = False
+            checks = events.count("verify")
             from datetime import timedelta
             class BehindDatabase(datetime):
                 @classmethod
@@ -320,6 +321,7 @@ def test_uncertain_action_requires_authorized_evidence_or_external_verification(
             monkeypatch.setattr(actions, "datetime", BehindDatabase)
             completed = await runner.ainvoke(plan_id="P", context=call)
             assert completed["task_execution_results"][0].status == "SUCCEEDED" and events.count("execute") == 1
+            assert events.count("verify") == checks + 1
     asyncio.run(scenario())
 
 
@@ -329,7 +331,7 @@ def test_approval_policy_cannot_be_removed_while_waiting(database, monkeypatch):
     definition = install(monkeypatch, events, remote, name)
     async def scenario():
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
-            await seed(sessions, count=1)
+            await seed(sessions, definition=knowledge_definition().model_copy(update={"tools": (name,)}), count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
             pending = (await runner.ainvoke(plan_id="P", context=call))["pending_actions"][0]
             from risk_platform.execution import actions
@@ -350,7 +352,7 @@ def test_multiple_actions_pause_in_task_order_and_reuse_previous_results(databas
     install(monkeypatch, events, remote, name)
     async def scenario():
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
-            await seed(sessions, count=2)
+            await seed(sessions, definition=knowledge_definition().model_copy(update={"tools": (name,)}), count=2)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
             for task_id in ("T0", "T1"):
                 result = await runner.ainvoke(plan_id="P", context=call)
@@ -371,7 +373,7 @@ def test_approval_material_and_audit_are_immutable_in_database(database, monkeyp
     install(monkeypatch, events, remote, name)
     async def scenario():
         async with resources(database, Agent(name, events), setup=True) as (sessions, saver, runner):
-            await seed(sessions, count=1)
+            await seed(sessions, definition=knowledge_definition().model_copy(update={"tools": (name,)}), count=1)
             call = InvestigationInvocation(runtime=await runtime(sessions, name, permissions))
             pending = (await runner.ainvoke(plan_id="P", context=call))["pending_actions"][0]
             for sql in ("UPDATE controlled_actions SET payload='{}' WHERE action_id=:id",

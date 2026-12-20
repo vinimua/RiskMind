@@ -161,7 +161,7 @@ class Agent:
         assert "path" not in json.dumps(kwargs["tool_limits"])
         return tools.ToolCall("csv_sample_statistics", request())
 
-    def observe_round(self, plan, results, **kwargs):
+    async def observe_round(self, plan, results, **kwargs):
         self.calls.append("observe")
         assert project_tool_results(results)[0]["items"][0]["content"]["value"] == .5
         return ObservationDraft(findings=[dict(statement="离线窗口坏标签占比为 0.5，不证明线上坏账率",
@@ -184,7 +184,7 @@ def test_registered_tool_result_is_validated_by_observation(dataset):
         state.update(await nodes.observation(state, investigation_agent=agent, runtime_context=runtime(dataset),
                                              observation_phase=run_phase))
         assert state["observation"].status == "SUCCEEDED"
-        bad = agent.observe_round(None, state["task_execution_results"])
+        bad = await agent.observe_round(None, state["task_execution_results"])
         bad.findings[0].sources[0].reference["reference_id"] = "other"
         with pytest.raises(ValueError):
             complete_observation(state["task_execution_results"], bad)

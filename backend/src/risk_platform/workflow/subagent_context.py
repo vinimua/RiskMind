@@ -1,7 +1,7 @@
 """子 Agent 输入投影与压缩边界；事实仍由阶段账本保存。"""
 import json
 from langchain_core.messages import ToolMessage
-from risk_platform.core.token_budget import request_tokens
+from risk_platform.core.token_budget import fit_tool_batches, request_tokens
 
 
 def validate_context(value):
@@ -60,77 +60,109 @@ def source_references(messages):
     return references
 
 
-def project_context(messages, tools, limit):
-    """只调整本次请求副本。先缩减包装，再减少完整项，最后只留可回查索引。"""
-    projected = list(messages)
-    size = request_tokens(projected, tools)
-    if size <= limit:
-        return projected
+def separate_progress(response, shown):
+    """账本保留模型原始响应。仅本任务重放时按当时可见来源重建临时笔记。"""
+    from risk_platform.execution.agent_contracts import TaskProgress
 
-    # 以消息位置区分批次，续接任务中工具调用 ID 可能重复。
-    pages = []
+    calls = response.tool_calls
+    if not any("task_progress" in call["args"] for call in calls):
+        return response
+    clean = [dict(call, args={k: v for k, v in call["args"].items() if k != "task_progress"})
+             for call in calls]
+    # 避免 SDK 的原始 tool_calls 副本重新携带未校验的字段。
+    extra = {k: v for k, v in response.additional_kwargs.items() if k != "tool_calls"}
+    content = response.content
+    if shown is not None:
+        notes, questions, closed, invalid = [], [], [], []
+        for call in calls:
+            if "task_progress" not in call["args"]:
+                continue
+            try:
+                progress = TaskProgress.model_validate(call["args"]["task_progress"])
+                entries = []
+                for finding in progress.analyses:
+                    refs = []
+                    for number in finding.sources:
+                        source = shown[number]
+                        refs.append(dict(execution_id=source["execution_id"],
+                                         reference_id=source.get("context_id") or source["reference"]["reference_id"]))
+                    entries.append(dict(statement=finding.statement, sources=refs))
+            except (KeyError, ValueError):
+                invalid.append(call["id"])
+                continue
+            notes.extend(entries)
+            questions.extend(progress.unresolved_questions)
+            closed.extend(progress.resolved_question_ids)
+        payload = dict(task_progress=dict(analyses=notes, unresolved_questions=questions, resolved_question_ids=closed))
+        if invalid:
+            payload["warning"] = "以下调用的阶段记录格式或来源无效，未采纳。请按可见来源重新核实。"
+            payload["invalid_progress_calls"] = invalid
+        content = json.dumps(payload, ensure_ascii=False)
+    return response.model_copy(update=dict(tool_calls=clean, additional_kwargs=extra, content=content))
+
+
+def project_context(messages, tools, limit, *, input_limit=None):
+    """先移出旧批次正文。只有超过硬输入预算才分页最新业务结果。"""
+    from risk_platform.core.working_memory import project_memory
+    assignment = next((i for i,m in reversed(list(enumerate(messages))) if m.type == "human" and '"tool_limits"' in m.content), None)
+
+    initial = list(messages) if assignment is None else project_memory(messages, assignment, "task_progress")
+    if request_tokens(initial, tools) <= limit:
+        return initial
+    batches = {}
     calls = set()
-    batch = latest = -1
-    for index, message in enumerate(messages):
+    latest = None
+    for index, message in enumerate(initial):
         if message.type == "ai":
             batch = index
             calls = {call["id"] for call in message.tool_calls}
         elif isinstance(message, ToolMessage) and message.tool_call_id in calls:
             body = json.loads(message.content)
-            if body.get("execution_id") and isinstance(body.get("items"), list):
-                pages.append((index, batch, body))
-                if not body.get("historical"):
-                    latest = batch
-    older = [(i, body) for i, group, body in pages if group != latest]
+            if not body.get("execution_id") or not isinstance(body.get("items"), list):
+                continue
+            if not body.get("historical"):
+                latest = batch
+            if not body["items"]:
+                continue
+            body["omitted_items"] = body.get("omitted_items", 0) + len(body.pop("items"))
+            if "start_item" in body:
+                body["next_item"] = body["start_item"]
+            body["body_omitted"] = True
+            body["recovery"] = "使用 read_execution_result 和 execution_id 补读；不得重跑业务工具"
+            batches.setdefault(batch, {})[index] = message.model_copy(
+                update={"content": json.dumps(body, ensure_ascii=False)})
+    current = batches.pop(latest, {})
+    view = fit_tool_batches(initial, batches.values(), max_tokens=limit,
+                            measure=lambda trial: request_tokens(trial, tools))
+    if input_limit is None or not current or request_tokens(view, tools) <= input_limit:
+        return view
 
-    def measure(index, body):
-        message = messages[index].model_copy(update={
-            "content": json.dumps(body, ensure_ascii=False, separators=(",", ":"))})
-        trial = projected.copy()
-        trial[index] = message
-        return request_tokens(trial, tools), message
+    # 补读页由读取阶段按实际剩余预算生成，不能在这里二次改变其游标。
+    pages = {}
+    for index in current:
+        body = json.loads(view[index].content)
+        if "start_item" not in body:
+            pages[index] = body
+    if not pages:
+        return view
 
-    # 子任务只使用 source_id，底层引用 schema 由服务端校验。
-    for index, body in older:
-        body.pop("reference_schema", None)
-        cost, message = measure(index, body)
-        if cost < size:
-            size, projected[index] = cost, message
-        if size <= limit:
-            return projected
-
-    # 优先保留每份结果的完整项。二分查找能装下的最长前缀，至少留一项再处理下一页。
-    for index, body in older:
-        items = body["items"]
-        total = len(items) + body.get("omitted_items", 0)
-        low, high = 1, len(items) - 1
-        while low <= high:
-            keep = (low + high) // 2
-            page = dict(body, items=items[:keep], omitted_items=total - keep,
-                        recovery="用 read_execution_result 补读其余完整项")
-            if "start_item" in page:
-                page["next_item"] = page["start_item"] + keep
-            cost, message = measure(index, page)
-            if cost <= limit or (keep == 1 and size > limit and cost < size):
-                size, projected[index] = cost, message
-            if cost <= limit:
-                low = keep + 1
-            else:
-                high = keep - 1
-        if size <= limit:
-            return projected
-
-    for index, body in older:
-        if not body["items"]:
-            continue
-        body["omitted_items"] = body.get("omitted_items", 0) + len(body.pop("items"))
-        if "start_item" in body:
-            body["next_item"] = body["start_item"]
-        body["body_omitted"] = True
-        body["recovery"] = "使用 read_execution_result 和 execution_id 补读；不得重跑业务工具"
-        cost, message = measure(index, body)
-        if cost < size:
-            size, projected[index] = cost, message
-        if size <= limit:
-            break
-    return projected
+    # 并行调用按同一页深度分配，避免第一路耗尽预算。每路至少展示一条完整项。
+    low, high = 1, max(len(body["items"]) for body in pages.values()) - 1
+    best = view
+    while low <= high:
+        depth = (low + high) // 2
+        trial = view.copy()
+        for index, body in pages.items():
+            items = body["items"]
+            if depth >= len(items):
+                continue
+            page = dict(body, items=items[:depth], total_items=len(items),
+                        next_item=depth, omitted_items=len(items)-depth)
+            trial[index] = view[index].model_copy(update={"content": json.dumps(page, ensure_ascii=False)})
+        if request_tokens(trial, tools) <= input_limit:
+            best = trial
+            low = depth + 1
+        else:
+            high = depth - 1
+    # 最小页仍超限时交由调用方按预算耗尽停止，不截断单条证据。
+    return best

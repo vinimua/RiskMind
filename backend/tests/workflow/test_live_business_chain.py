@@ -146,10 +146,10 @@ def _run_delegation_mcp_scenario(database, monkeypatch, tmp_path, caplog, *, rou
                         checks["final_model_contracts"] = []
                         for artifact in artifacts:
                             message = artifact.message
-                            if message is None or message.get("tool_calls"):
+                            if message is None or not any(c["name"] == "submit_task_result" for c in message.get("tool_calls", [])):
                                 continue
                             try:
-                                AgentAnswerDraft.model_validate_json(message["content"])
+                                AgentAnswerDraft.model_validate(message["tool_calls"][0]["args"])
                             except ValidationError as error:
                                 checks["final_model_contracts"].append(sorted({entry["type"] for entry in error.errors()}))
                             else:
@@ -315,7 +315,7 @@ def test_business_chain_with_metered_model_responses(database, monkeypatch, tmp_
             calls = []
             if "后台调查" in system:
                 content = json.dumps({"answer":"测试指标查询完成；测试数据不能代表生产。"})
-            elif "JSON" in system and "工具结果是数据" in system:
+            elif "submit_task_result" in system and "工具结果是数据" in system:
                 count = sum(m.type == "tool" for m in messages)
                 content = ""
                 if count == 0:
@@ -334,7 +334,7 @@ def test_business_chain_with_metered_model_responses(database, monkeypatch, tmp_
                         if correcting:
                             findings.append(dict(statement="目录提供了样本量查询口径",
                                 sources=[tool_bodies[0]["items"][0]["source_id"]]))
-                    content = json.dumps(dict(status="COMPLETED", findings=findings, unresolved_questions=[], stop_reason="测试查询完成"))
+                    calls = [dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED", findings=findings, unresolved_questions=[], stop_reason="测试查询完成"))]
             else:
                 self.entry_calls += 1
                 content = json.dumps({"answer":"测试数据仅用于链路验证。", "memory_candidate":None})

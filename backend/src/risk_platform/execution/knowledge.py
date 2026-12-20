@@ -30,6 +30,8 @@ class KnowledgeReference(BaseModel):
 
 def observation_items(payload):
     return [dict(reference_id=c.context_id, content=c.content,
+                 title=c.supporting_hits[0].title,
+                 section_paths=list(dict.fromkeys(hit.section_path for hit in c.supporting_hits)),
                  sources=[hit.source.model_dump(mode="json") for hit in c.supporting_hits])
             for c in payload.resolved.contexts]
 

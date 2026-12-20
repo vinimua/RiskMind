@@ -42,9 +42,9 @@ class SkillPlanner(Planner):
             assert not options.get("skill_materials")
         return super().formulate_tool_call(task, *args, **options)
 
-    def observe_round(self, plan, results, **options):
+    async def observe_round(self, plan, results, **options):
         assert options["skill_materials"][0]["name"] == "feature-drift-investigation"
-        return super().observe_round(plan, results, **options)
+        return await super().observe_round(plan, results, **options)
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
@@ -149,4 +149,46 @@ def test_main_graph_reuses_committed_read_boundary_after_lost_checkpoint(databas
             async with sessions() as session:
                 rows = await session.scalars(select(PlanningDialogueRow).order_by(PlanningDialogueRow.sequence))
                 assert [json.loads(row.payload)["kind"] for row in rows if json.loads(row.payload)["kind"] != "calling"] == ["catalogue", "model", "read", "plan"]
+    asyncio.run(scenario())
+
+def test_progress_survives_loss_after_second_planning_call(database, monkeypatch):
+    agent = SkillPlanner()
+    retrieval(monkeypatch, agent)
+    turns = []
+    def model(source, *, skill_messages, **kwargs):
+        turns.append(len(skill_messages))
+        if not skill_messages:
+            return SkillPlanner.initial_plan(agent, source, skill_messages=[], **kwargs)
+        if len(skill_messages) == 2:
+            progress = dict(
+                            unresolved_questions=["分组口径一致吗？"])
+            args = dict(name="feature-drift-investigation", resource="references/psi.md", planning_progress=progress)
+            return dict(role="assistant", tool_calls=[dict(id="second", type="function",
+                function=dict(name="read_skill", arguments=json.dumps(args)))])
+        note = json.loads(skill_messages[2]["content"])["planning_progress"]
+        assert note["unresolved_questions"] == ["分组口径一致吗？"]
+        assert "planning_progress" not in json.loads(skill_messages[2]["tool_calls"][0]["function"]["arguments"])
+        assert json.loads(skill_messages[-1]["content"])["resource"] == "references/psi.md"
+        plan = Planner.initial_plan(agent, source)
+        plan.tasks[0].skill_refs = (SkillMaterialRef(skill_name="feature-drift-investigation", resource="SKILL.md"),)
+        return plan
+    agent.initial_plan = model
+    original = planning_module._planning_turn
+    interrupted = False
+    async def interrupt(*args, **kwargs):
+        nonlocal interrupted
+        result = await original(*args, **kwargs)
+        if len(turns) == 2 and not interrupted:
+            interrupted = True
+            raise ProcessLost()
+        return result
+    monkeypatch.setattr(planning_module, "_planning_turn", interrupt)
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            await seed_round(sessions)
+            with pytest.raises(ProcessLost):
+                await call(runner, sessions)
+        async with resources(database, agent) as (sessions, _, runner):
+            assert (await call(runner, sessions))["round_complete"]
+            assert turns == [0, 2, 4]
     asyncio.run(scenario())

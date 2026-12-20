@@ -18,7 +18,7 @@ class SingleToolModel:
         import json
         from langchain_core.messages import AIMessage
         if any(m.type == "tool" for m in messages):
-            return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="完成")), response_metadata={"finish_reason":"stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="完成"))], response_metadata={"finish_reason":"tool_calls"})
         self.events.append("query")
         arguments = self.arguments.model_dump(mode="json") if hasattr(self.arguments, "model_dump") else self.arguments
         return AIMessage(content="", tool_calls=[dict(id="read",name=self.name,args=arguments)], response_metadata={"finish_reason":"tool_calls"})

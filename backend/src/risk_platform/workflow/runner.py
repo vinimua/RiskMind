@@ -17,7 +17,7 @@ from risk_platform.workflow.persistence.planning_models import PlanningRunRow
 from risk_platform.workflow.persistence.recovery_models import InvestigationRunRow
 from risk_platform.workflow.invocation import InvestigationInvocation, require_invocation
 from risk_platform.workflow.access import authorize_run
-from risk_platform.workflow.run_guard import _claim
+from risk_platform.workflow.run_guard import _claim, _bind_execution_run
 from risk_platform.workflow.checkpoints import to_checkpoint_data, validate_checkpoint
 
 
@@ -132,9 +132,12 @@ class InvestigationRunner:
                         action["task_id"], "CANCEL")) is not None and action["task_id"] not in pauses[0].value["cancelled_tasks"]
                         for action in pending])
                 # EXECUTING 在取得运行锁后表示旧写入仍待核实，不能沿用旧的审批中断。
+                # 活跃任务恢复时重新核实外部状态；已取消且仍未知的操作等待人工裁决。
+                stopped = pauses[0].value["cancelled_tasks"]
                 unchanged = all(action["status"] == saved["status"] and (
                     action["status"] == "PENDING_CONFIRMATION" or
-                    (action["status"] == "UNCERTAIN" and not action["resolved"]))
+                    (action["status"] == "UNCERTAIN" and not action["resolved"]
+                     and action["task_id"] in stopped))
                     for saved, action in zip(saved_actions, pending, strict=True))
                 if unchanged and not cancelled:
                     return {"run_id": run_id, "investigation_id": case_id, "round_complete": False,
@@ -144,6 +147,15 @@ class InvestigationRunner:
                     raise ledger.LedgerIntegrityError("checkpoint 已结束但调查推进尚未完成")
                 output = snapshot.values
             else:
+                # 根运行已取得新代次。恢复已接受的后继轮次时也须隔离旧运行，
+                # 否则旧 STARTED 和当前调用会持有同一代次，无法安全接管。
+                if active.execution.identity != run_identity and snapshot.next in (("task_execution",), ("observation",)):
+                    identity = active.execution.identity
+                    async with self._sessions.begin() as session:
+                        trusted = await authorize_run(session, active.runtime)
+                        await active.execution.guard.check(session)
+                        plan = await session.get(AcceptedPlanRow, identity.plan_id)
+                        await _bind_execution_run(session, identity, plan, trusted, policy)
                 interrupted = any(task.interrupts for task in snapshot.tasks)
                 initial = Command(resume=True) if interrupted else None if snapshot.values else to_checkpoint_data(dict(checkpoint_schema_version=3, investigation_tool_concurrency=limit, run_id=run_id, plan_id=plan_id,
                     planning_input=context.investigation.planning_input))

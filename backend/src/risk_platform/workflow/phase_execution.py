@@ -158,7 +158,7 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
             if stored is None:
                 raise ledger.LedgerIntegrityError("已选结果缺少阶段输入")
             historical = ledger.read_operation(stored)
-            fields = {"model_name", "prompt_version"}
+            fields = set() if value.operation_type == OperationType.OBSERVATION_MODEL else {"model_name", "prompt_version"}
             if historical.model_dump(exclude=fields) != value.model_dump(exclude=fields):
                 raise ledger.LedgerConflictError("阶段业务输入变化，不能复用历史结果")
             history = await access.read_operation_history(session, historical, context=runtime)
@@ -220,7 +220,7 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
         try:
             artifact = await (recover() if recover is not None and history else produce())
         except (TimeoutError, APITimeoutError):
-            if value.operation_type not in (OperationType.AGENT_MODEL, OperationType.AGENT_CONTEXT):
+            if value.operation_type not in (OperationType.AGENT_MODEL, OperationType.AGENT_CONTEXT, OperationType.OBSERVATION_MODEL):
                 raise
             # 模型调用没有业务写入副作用；超时只终止当前任务，恢复时复用失败事实。
             async with sessions.begin() as session:
@@ -229,7 +229,7 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
                 await ledger.settle_attempt(session, attempt_id, "FAILED", code="AGENT_REQUEST_TIMEOUT")
             raise
         except ContextBudgetExceeded:
-            if value.operation_type not in (OperationType.AGENT_MODEL, OperationType.AGENT_CONTEXT):
+            if value.operation_type not in (OperationType.AGENT_MODEL, OperationType.AGENT_CONTEXT, OperationType.OBSERVATION_MODEL):
                 raise
             # 明确的输入超限没有业务副作用；保存失败原因，恢复时继续结算 PARTIAL。
             async with sessions.begin() as session:
@@ -243,6 +243,9 @@ async def _phase(sessions, invocation, value, produce, *, runtime, recover=None,
         # 外部调用期间可能已经失去锁或权限，因此返回结果后也必须重新检查。
         await invocation.guard.check(session)
         await access._check_registered_operation(session, value, runtime)
+        if artifact.observation is not None:
+            from risk_platform.workflow.observation import historical_ids
+            await access.authorized_prior_results(session, value, runtime, historical_ids(artifact.observation))
         # COMMITTED 表示结果可靠落库；artifact 内业务状态仍可能是 FAILED / REJECTED。
         result = await ledger.commit_result(session, attempt_id, "result-" + uuid4().hex, artifact)
         if action_id is not None:
@@ -362,8 +365,38 @@ async def observation_phase(produce, *, sessions, call, model_name, results, age
             (CASE_REFERENCE_RULE + json.dumps(reference, sort_keys=True) if reference is not None else "") +
             json.dumps(skill_materials, ensure_ascii=False, sort_keys=True)).encode()).hexdigest(),
         execution_refs=tuple(r.execution_id for r in results))
-    async def explain():
-        return AgentArtifact(observation=await produce())
+    async def model_step(index, digest, generate):
+        # 补读是对已授权、不可变结果的确定性投影，恢复时用同一请求摘要重放。
+        turn = value.model_copy(update=dict(operation_type=OperationType.OBSERVATION_MODEL,
+            step_id=f"observe-{index}", prompt_version=digest))
+        async def invoke():
+            reply = await generate()
+            return AgentArtifact(message=reply.model_dump(mode="json"))
+        from risk_platform.workflow.observation import ObservationReply
+        artifact = await _phase(sessions, execution, turn, invoke, runtime=runtime)
+        return ObservationReply.model_validate(artifact.message)
 
-    artifact = await _phase(sessions, execution, value, explain, runtime=runtime)
+    async def read_prior(execution_id):
+        async with sessions() as session:
+            await authorize_run(session, runtime)
+            await execution.guard.check(session)
+            result, = await access.authorized_prior_results(session, value, runtime, {execution_id})
+        check = tool_definition(result.tool_name).authorize_reuse
+        if check and result.payload is not None:
+            from risk_platform.workflow.tool_slots import reauthorize_tool_results
+            await reauthorize_tool_results({check}, runtime=runtime, execution=execution,
+                                           sessions=sessions, agent_id=None)
+            async with sessions() as session:
+                await authorize_run(session, runtime)
+                await execution.guard.check(session)
+                result, = await access.authorized_prior_results(session, value, runtime, {execution_id})
+        return result
+
+    async def explain():
+        async with sessions() as session:
+            if await ledger._observation_results(session, value) != results:
+                raise ledger.LedgerIntegrityError("Observation inputs differ from committed executions")
+        return AgentArtifact(observation=await produce(model_step, read_prior))
+
+    artifact = await _phase(sessions, execution, value, explain, runtime=runtime, recover=explain)
     return artifact.observation

@@ -100,7 +100,7 @@ def test_verify_committed_configuration_version(database, monkeypatch, same_task
             if count < len(steps):
                 return AIMessage(content="", tool_calls=[dict(id=f"step-{count}", name=steps[count],
                     args={"target":"R"})], response_metadata={"finish_reason":"tool_calls"})
-            return AIMessage(content=json.dumps(draft), response_metadata={"finish_reason":"stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=draft)], response_metadata={"finish_reason":"tool_calls"})
 
     agent = SimpleNamespace(model="test-model", tool_model=ScriptedModel(),
         observe_round=lambda *a, **k: ObservationDraft(findings=[], unresolved_questions=[], action="STOP", stop_reason="完成"))

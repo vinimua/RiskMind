@@ -76,7 +76,7 @@ def draft(results):
 
 def run(results, data=None, failure=None):
     class Agent:
-        def observe_round(self, *_, **__):
+        async def observe_round(self, *_, **__):
             if failure:
                 raise failure
             return ObservationDraft.model_validate(data if data is not None else draft(results))
@@ -121,6 +121,10 @@ def test_tool_projection_preserves_states_and_sources_without_mutating_results()
     assert projected[0]["items"][0]["content"] == results[0].payload.resolved.contexts[0].content
     assert projected[0]["items"][0]["sources"][0] == results[0].payload.resolved.contexts[0].supporting_hits[0].source.model_dump(mode="json")
     assert projected[0]["tool_name"] == "knowledge_search"
+    assert projected[0]["reference_schema"]
+    child = project_tool_results(results, max_tokens=4000, include_reference_schema=False)
+    assert all("reference_schema" not in item for item in child)
+    assert child[0]["items"] == projected[0]["items"]
     assert projected[2]["error"]["retryable"] is False
     assert estimate_tokens(json.dumps(projected, ensure_ascii=False, separators=(",", ":"))) <= 4000
     assert [r.model_dump_json() for r in results] == before
@@ -129,6 +133,10 @@ def test_tool_projection_preserves_states_and_sources_without_mutating_results()
 def test_tool_projection_omits_whole_context_instead_of_changing_meaning():
     from risk_platform.workflow.observation import project_tool_results
     result = execution()
+    full = project_tool_results([result], max_tokens=None, context_tokens=1, include_reference_schema=False)
+    assert full[0]["items"][0]["content"] == result.payload.resolved.contexts[0].content
+    from risk_platform.workflow.observation import result_page
+    assert full[0]["items"] == result_page(result)["items"]
     projected = project_tool_results([result], context_tokens=1)
     assert projected[0]["items"] == []
     assert projected[0]["omitted_items"] == 1
@@ -232,8 +240,8 @@ def test_actual_deadline_without_partial_output():
     import time
     results = [execution()]
     class Slow:
-        def observe_round(self, *_, **__):
-            time.sleep(.04)
+        async def observe_round(self, *_, **__):
+            await asyncio.sleep(.04)
             return ObservationDraft.model_validate(draft(results))
     ctx = KnowledgeExecutionContext(actor_id="a", index_profile=IndexProfile.PARENT_CHILD, timeout_seconds=.001)
     result = asyncio.run(nodes.observation(current(results), investigation_agent=Slow(), runtime_context=runtime_for((current(results))["planning_input"], ctx), observation_phase=run_phase))
@@ -245,7 +253,7 @@ def test_business_observation_does_not_close_case_or_change_execution_results(mo
     results = [execution()]
     state = current(results)
     class Agent:
-        def observe_round(self, *_, **__):
+        async def observe_round(self, *_, **__):
             if bad_model:
                 raise ValueError("private")
             return ObservationDraft.model_validate(draft(results))
@@ -283,7 +291,7 @@ def test_explanation_input_copy_cannot_replace_authoritative_result():
     results = [execution()]
     original_text = results[0].payload.resolved.contexts[0].content
     class MutatingAgent:
-        def observe_round(self, plan, supplied, **options):
+        async def observe_round(self, plan, supplied, **options):
             # 模拟调用方代码误改模型嵌套对象；系统校验仍须对照原输入，而非此副本。
             supplied[0].payload.resolved.contexts[0].supporting_hits[0].source.document_version = "forged"
             data = draft(supplied)
@@ -314,3 +322,137 @@ def test_saved_failed_result_page_does_not_turn_failure_into_empty_success():
     page = result_page(execution(status="FAILED"))
     assert page["status"] == "FAILED" and page["items"] == []
     assert page["error"]["code"] == "DEPENDENCY_FAILURE" and page["next_item"] is None
+
+
+def test_observer_filters_reads_and_validates_visible_evidence(monkeypatch):
+    import json
+    from openai.types.chat import ChatCompletionMessage
+    from risk_platform.agents import investigation
+    from risk_platform.workflow.observation import ObservationResponseError
+
+    results = [execution(0), execution(1)]
+    state = current(results)
+    outcomes = state["agent_results"]
+    outcomes[0] = outcomes[0].model_copy(update={"findings": ObservationDraft.model_validate(draft(results)).findings})
+    seen = []
+
+    def create(**request):
+        seen.append(request)
+        name, arguments = steps.pop(0)
+        message = ChatCompletionMessage(role="assistant", content=None, tool_calls=[
+            dict(id=str(len(seen)), type="function", function=dict(name=name, arguments=json.dumps(arguments)))])
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls", message=message)])
+
+    agent = investigation.InvestigationAgent(SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=create))), "test-model", tool_model=None)
+
+    async def step(index, digest, generate):
+        return await generate()
+
+    def observe():
+        return asyncio.run(agent.observe_round(state["investigation_plan"], results,
+            agent_results=outcomes, model_step=step))
+
+    submit = ("submit_observation", draft(results[1:]))
+    steps = [submit]
+    with pytest.raises(ObservationResponseError, match="reference_not_presented"):
+        observe()
+    initial = json.loads(seen[0]["messages"][1]["content"])
+    assert [row["execution_id"] for row in initial["executions"]] == ["E0"]
+    assert "E1" not in json.dumps(initial) and "execution_refs" not in json.dumps(initial)
+    assert [t["function"]["name"] for t in seen[0]["tools"]] == ["submit_observation","read_execution_result"]
+    read = "read_execution_result"
+    for args in ({"execution_id":"foreign"}, {"task_id":"T1","execution_id":"E1"},
+                 {"task_id":"T1","observation_progress":{"analyses":[{"statement":"x",
+                 "sources":[{"execution_id":"E1","reference_id":"P1"}]}]}}):
+        steps = [(read,args)]
+        with pytest.raises(ValueError):
+            observe()
+    steps = [(read,dict(task_id="T1",observation_progress=dict(unresolved_questions=["check"]))),
+             (read,dict(execution_id="E1",observation_progress=dict(resolved_question_ids=["Q1"],
+                 analyses=[dict(statement="note",sources=[dict(execution_id="E0",reference_id="P0")])]))),submit]
+    assert observe().findings[0].sources[0].execution_id == "E1"
+    messages = seen[-1]["messages"]
+    assert json.loads(messages[1]["content"])["working_memory"]["analyses"][0]["statement"] == "note"
+    assert json.loads(messages[1]["content"])["working_memory"]["unresolved_questions"] == []
+    assert "observation_progress" not in json.dumps(messages[2:])
+    assert json.loads(messages[-1]["content"])["items"][0]["reference_id"] == "P1"
+    from risk_platform.core.token_budget import request_tokens
+    # 预算仅比原请求少一个 token，引用仍在任务里，移出的正文不能支持新结论。
+    limit = request_tokens(seen[0]["messages"], seen[0]["tools"]) - 1
+    with monkeypatch.context() as limited:
+        limited.setattr(investigation, "OBSERVATION_INPUT", limit)
+        steps = [("submit_observation", draft(results))]
+        with pytest.raises(ObservationResponseError, match="reference_not_presented"):
+            observe()
+        assert json.loads(seen[-1]["messages"][1]["content"])["executions"] == []
+    monkeypatch.setattr(investigation, "OBSERVATION_READS", 1)
+    steps = [(read,dict(task_id="T1")), (read,dict(execution_id="E1"))]
+    with pytest.raises(ObservationResponseError, match="read_limit"):
+        observe()
+    assert len(seen[-1]["tools"]) == 1
+
+
+def test_compressed_round_keeps_locators_and_requires_visible_prior_page(monkeypatch):
+    import json
+    from risk_platform.agents import investigation
+    from risk_platform.workflow.observation import complete_observation, ObservationReply, ObservationResponseError
+    from risk_platform.core.token_budget import request_tokens
+    old, recent, current_result = execution(1), execution(2), execution(3)
+    first = complete_observation([old], ObservationDraft.model_validate(draft([old])))
+    # Long reference metadata creates pressure without enlarging the actual result page.
+    first = first.model_copy(update={"findings": first.findings * 16})
+    second = complete_observation([recent], ObservationDraft.model_validate(draft([recent])))
+    tasks = [dict(round_id=rid, observation_id=o.observation_id, task_id="same",
+                  execution_refs=[e.execution_id], status="COMPLETED", objective="check",
+                  findings=[draft([e])["findings"][0]], unresolved_questions=[])
+             for rid, o, e in [("R1",first,old),("R2",second,recent)]]
+    requests = []
+    reads = []
+    state = current([current_result])
+    agent = investigation.InvestigationAgent(None, "test-model", tool_model=None)
+
+    async def load(eid):
+        reads.append(eid)
+        assert eid == old.execution_id
+        return old
+
+    async def step(index, digest, generate):
+        name, args = steps.pop(0)
+        return ObservationReply(finish_reason="tool_calls", calls=[dict(id=str(index), type="function",
+            function=dict(name=name, arguments=json.dumps(args)))])
+
+    from risk_platform.core import token_budget
+    original = token_budget.check_request_budget
+    def capture(request, **kwargs):
+        requests.append(request)
+        return original(request, **kwargs)
+
+    monkeypatch.setattr(token_budget, "check_request_budget", capture)
+    def run():
+        return asyncio.run(agent.observe_round(state["investigation_plan"], [current_result],
+            agent_results=state["agent_results"], previous_observations=[first, second],
+            previous_tasks=tasks, observation_sources={first.observation_id:"S1",second.observation_id:"S2"},
+            model_step=step, read_prior=load))
+
+    submit = ("submit_observation", draft([old]))
+    steps = [submit]
+    with pytest.raises(ObservationResponseError, match="reference_not_presented"):
+        run()
+    limit = request_tokens(**requests[0]) - 1
+    monkeypatch.setattr(investigation, "OBSERVATION_INPUT", limit)
+    task = ("read_execution_result", dict(round_id="R1",task_id="same"))
+    steps = [task,submit]
+    with pytest.raises(ObservationResponseError, match="reference_not_presented"):
+        run()
+    assert not reads
+    assert json.loads(requests[-1]["messages"][-1]["content"])["items"] == tasks[0]["findings"]
+    steps = [task, ("read_execution_result", dict(execution_id=old.execution_id)),submit]
+    assert run().findings == first.findings[:1]
+    data = json.loads(requests[-1]["messages"][1]["content"])
+    record, = data["historical_memory"]
+    assert record["source_id"] == "S1" and record["round_id"] == "R1"
+    assert record["execution_summaries"][0]["execution_id"] == old.execution_id
+    assert record["task_refs"][0]["execution_ids"] == [old.execution_id]
+    assert [r["round_id"] for r in data["previous_observations"]] == ["R2"]
+    assert reads == [old.execution_id]

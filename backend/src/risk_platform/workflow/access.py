@@ -131,7 +131,7 @@ async def _check_registered_operation(session, value, context):
         if value.candidate_request is not None:
             request = definition.tool.args_schema.model_validate(value.candidate_request)
             definition.validate_request(context, request)
-    if value.operation_type == OperationType.OBSERVATION:
+    if value.operation_type in (OperationType.OBSERVATION, OperationType.OBSERVATION_MODEL):
         for result in await ledger._observation_results(session, value):
             _check_registered_result(result, context)
     if value.operation_type == OperationType.AGENT_CONTEXT:
@@ -139,6 +139,17 @@ async def _check_registered_operation(session, value, context):
             if result.execution_id not in inherited_results:
                 _check_registered_result(result, context)
     return inherited_results
+
+
+async def authorized_prior_results(session, operation, context, execution_ids):
+    from dataclasses import replace
+    results = []
+    for prior, result in await ledger.prior_executions(session, operation, execution_ids):
+        source_context = replace(context, round=prior)
+        check_runtime(source_context, InvestigationAction.READ)
+        _check_registered_result(result, source_context)
+        results.append(result)
+    return results
 
 
 async def read_operation_history(session, expected: AgentOperationInput, *, context):
@@ -160,8 +171,8 @@ async def read_operation_history(session, expected: AgentOperationInput, *, cont
             if artifact.execution is not None:
                 _check_registered_result(artifact.execution, context)
             elif artifact.observation is not None:
-                for result in await ledger._observation_results(session, expected):
-                    _check_registered_result(result, context)
+                from risk_platform.workflow.observation import historical_ids
+                await authorized_prior_results(session, expected, context, historical_ids(artifact.observation))
         output.append(AttemptFact(attempt.attempt_id, attempt.attempt_number, attempt.status, attempt.resolution_code,
                                   attempt.started_at, attempt.ended_at, attempt.actor_id, attribution, artifact))
     return tuple(output)

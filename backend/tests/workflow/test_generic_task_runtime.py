@@ -84,7 +84,7 @@ def test_observation_needs_generic_identity_not_knowledge_binding(monkeypatch):
     source["task_execution_results"] = results
     runtime = replace(make_runtime(source["planning_input"]), tools=())
     class Agent:
-        def observe_round(self, *_, **__):
+        async def observe_round(self, *_, **__):
             from risk_platform.workflow.observation import ObservationDraft
             return ObservationDraft.model_validate(draft(results))
     output = asyncio.run(nodes.observation(source, investigation_agent=Agent(), runtime_context=runtime, observation_phase=run_phase))

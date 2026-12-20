@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+from risk_platform.workflow.run_guard import RecoveryBlockedError
+from risk_platform.workflow.persistence.repository import LedgerConflictError, LedgerIntegrityError
 
 from openai import APITimeoutError, APIConnectionError, APIStatusError
 from risk_platform.core.token_budget import ContextBudgetExceeded
@@ -103,7 +105,8 @@ async def task_execution(state, *, investigation_agent, call, sessions):
 
 
 async def observation(state: InvestigationState, *, investigation_agent: InvestigationAgent,
-                      runtime_context: InvestigationRuntimeContext, observation_phase, previous_observations=(), skill_materials=()) -> dict[str, object]:
+                      runtime_context: InvestigationRuntimeContext, observation_phase, previous_observations=(), previous_tasks=(),
+                      observation_sources=None, skill_materials=()) -> dict[str, object]:
     """统一 Observation 阶段入口，分离解释逻辑与持久化机制。"""
     planning_input = _business_model(InitialPlanningInput, state["planning_input"])
     check_runtime(runtime_context, InvestigationAction.CONTINUE, planning_input)
@@ -116,9 +119,10 @@ async def observation(state: InvestigationState, *, investigation_agent: Investi
 # | 原始调查背景 | credit-v3 的 PSI 出现异常，需要调查 |
 # | 第一轮 Observation | 查到近期规则发生变更，但尚不清楚适用版本 |
 # | 第二轮 Observation | 查到适用版本，但尚未确认异常时段是否已生效 |
-    async def explain():
+    async def explain(model_step, read_prior):
         return await _interpret_observation(
-            plan, results, planning_input=planning_input,
+            plan, results, model_step=model_step, planning_input=planning_input, read_prior=read_prior,
+            previous_tasks=previous_tasks, observation_sources=observation_sources,
             investigation_agent=investigation_agent, timeout_seconds=runtime_context.timeout_seconds,
             previous_observations=previous_observations,
             skill_materials=skill_materials, agent_results=state["agent_results"],
@@ -154,7 +158,7 @@ async def observation(state: InvestigationState, *, investigation_agent: Investi
 #                   └─ 超时、非法输出等 → 生成 INCONCLUSIVE
 
 async def _interpret_observation(
-    plan, results, *, planning_input, investigation_agent: InvestigationAgent,
+    plan, results, *, model_step, read_prior, previous_tasks, observation_sources, planning_input, investigation_agent: InvestigationAgent,
     timeout_seconds, previous_observations=(), available_capabilities=(), skill_materials=(), agent_results=(),
     investigation_id=None, round_id=None,
 ):
@@ -179,9 +183,17 @@ async def _interpret_observation(
 # - 原始调查背景。
 # - 历史 Observation。
 # - 当前绑定工具对应的可用能力。
-            draft = await asyncio.to_thread(
-                investigation_agent.observe_round, plan.model_copy(deep=True),
-                [result.model_copy(deep=True) for result in results],
+            loaded = {}
+
+            async def load_evidence(execution_id):
+                result = await read_prior(execution_id)
+                loaded[execution_id] = result
+                return result.model_copy(deep=True)
+
+            draft = await investigation_agent.observe_round(
+                plan.model_copy(deep=True),
+                [result.model_copy(deep=True) for result in results], model_step=model_step,
+                read_prior=load_evidence, previous_tasks=previous_tasks, observation_sources=observation_sources,
                 planning_input=planning_input.model_copy(deep=True),
                 previous_observations=previous_observations, agent_results=agent_results,
                 available_capabilities=available_capabilities,
@@ -190,11 +202,13 @@ async def _interpret_observation(
             )
             # 完成正式 Observation 的构造和来源校验。
         validation_stage = "formal_observation"
-        output = complete_observation(results, draft)
+        output = complete_observation(results, draft, historical_results=loaded.values())
     except ContextBudgetExceeded:
         output = inconclusive_observation(results, "OBSERVATION_INPUT_BUDGET_EXCEEDED", "工具结果超出解释输入预算，未形成结论")
     except (TimeoutError, APITimeoutError):
         output = inconclusive_observation(results, "OBSERVATION_TIMEOUT", "本轮知识解释超时")
+    except (RecoveryBlockedError, LedgerConflictError, LedgerIntegrityError):
+        raise
     except ValueError as error:
         diagnostic = {"reason": type(error).__name__}
         if isinstance(error, ObservationResponseError):
@@ -206,6 +220,6 @@ async def _interpret_observation(
         output = inconclusive_observation(results, "OBSERVATION_INVALID", "本轮知识解释结构或来源引用不合法")
     except (APIConnectionError, APIStatusError):
         output = inconclusive_observation(results, "OBSERVATION_DEPENDENCY_FAILURE", "知识解释服务未能完成请求")
-    except Exception:
+    except RuntimeError:
         output = inconclusive_observation(results, "OBSERVATION_FAILED", "本轮知识解释未能完成")
     return output

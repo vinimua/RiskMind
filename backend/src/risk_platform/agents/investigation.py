@@ -1,10 +1,12 @@
 """调查主 Agent 负责规划与解释；任务工具循环由所选子 Agent 执行。"""
 
 import json
+import asyncio
+import hashlib
 from pathlib import Path
 
 from openai import OpenAI
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, model_validator, ValidationError
 from risk_platform.core.observability import observation, record_usage
 from risk_platform.core.case_reference import CASE_REFERENCE_RULE
 
@@ -29,6 +31,25 @@ PLANNING_DIALOGUE = 8000
 PLANNING_MARGIN = 512
 
 
+class PlanningSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    execution_id: str = Field(min_length=1)
+    reference_id: str = Field(min_length=1)
+
+
+class PlanningAnalysis(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    statement: str = Field(min_length=1)
+    sources: list[PlanningSource] = Field(min_length=1)
+
+
+class PlanningProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    analyses: list[PlanningAnalysis] = Field(default_factory=list)
+    resolved_question_ids: list[str] = Field(default_factory=list)
+    unresolved_questions: list[str] = Field(default_factory=list)
+
+
 def planning_instructions(skill_catalogue):
     """从本轮目录生成系统规则与读取工具声明，供请求和恢复指纹共用。"""
     from langchain_core.utils.function_calling import convert_to_openai_tool
@@ -40,6 +61,11 @@ def planning_instructions(skill_catalogue):
         "带 user_authorized_continuation 的实例必须选择并续接，此授权不代替工具审批。"
         "不能自动重提用户取消的任务或换执行者绕过停止决定。"
         "同批仅包含任务工具或仅读取工具，依赖前序结果的任务放在后续轮次。")
+    task_rules += ("\n继续读取时可在任意读取调用的 planning_progress 记录新增规划线索和待核实问题。"
+        "analyses 仅引用此前可见的执行结果项 execution_id 和 reference_id。"
+        "取得新证据后，继续读取前及时记录分析及来源。旧工具正文可能被移出，资料摘录不证明本案事实。"
+        "working_memory 是模型的阶段记录；已解决的问题填写 resolved_question_ids。"
+        "笔记不属于正式证据，不替代任务 skill_refs 或授权。需要核实时补读原文。")
     catalogue = [
         {"name": item["name"], "description": item["description"]} for item in skill_catalogue]
     system = INITIAL_PLANNING_SYSTEM_PROMPT + "\n" + task_rules
@@ -52,6 +78,10 @@ def planning_instructions(skill_catalogue):
     else:
         system += "\n本轮没有可用调查方法，任务 skill_refs 填空数组。"
     declarations.append(convert_to_openai_tool(read_execution_result))
+    from langchain_core.utils.function_calling import convert_to_openai_function
+    schema = convert_to_openai_function(PlanningProgress)["parameters"]
+    for reader in declarations:
+        reader["function"]["parameters"]["properties"]["planning_progress"] = schema
     return system, declarations
 
 
@@ -98,6 +128,8 @@ def initial_planning_request(planning_input, *, previous_observations=(),
     declarations.extend(convert_to_openai_tool(TASK_TOOLS[name]) for name in sorted(names & TASK_TOOLS.keys()))
     if previous_observations:
         fit_planning_history(messages, declarations, context_payload, observation_sources or {}, round_cache)
+    from risk_platform.core.working_memory import project_memory
+    messages = project_memory(messages, 1, "planning_progress")
     return messages, declarations
 
 
@@ -113,7 +145,11 @@ def fit_planning_history(messages, declarations, payload, observation_sources, r
     messages[1]["content"] = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     size = request_tokens(messages[:2], declarations)
     # 按正式计划所属轮次分组。执行记录可能被续接任务复用，不能靠 execution_id 猜轮次。
-    for old in list(observations[:-1]):
+    earlier = set()
+    original = observations
+    for position, old in enumerate(original[:-1]):
+        if position:
+            earlier.update(e["execution_id"] for e in original[position - 1]["execution_summaries"])
         if size <= hard - PLANNING_DIALOGUE:
             break
         oid = old["observation_id"]
@@ -124,7 +160,7 @@ def fit_planning_history(messages, declarations, payload, observation_sources, r
         source = observation_sources.get(oid)
         record = round_cache.get(source) if round_cache is not None else None
         if record is None:
-            record = compact_round(old, group, source)
+            record = compact_round(old, group, source, earlier_ids=earlier)
             if round_cache is not None:
                 round_cache[source] = record
         view = dict(payload)
@@ -143,6 +179,34 @@ def fit_planning_history(messages, declarations, payload, observation_sources, r
         raise ContextBudgetExceeded("无法完整保留调查发现、来源和未解决问题，停止规划")
 
 
+OBSERVATION_INPUT = 24000
+OBSERVATION_OUTPUT = 4096
+OBSERVATION_READS = 8
+
+
+class ObservationRead(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    round_id: str | None = Field(default=None, min_length=1)
+    task_id: str | None = Field(default=None, min_length=1)
+    execution_id: str | None = Field(default=None, min_length=1)
+    start_item: int = Field(default=0, ge=0)
+    observation_progress: PlanningProgress | None = None
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if self.round_id and not self.task_id:
+            raise ValueError("轮次仅用于定位历史任务")
+        if (self.task_id is None) == (self.execution_id is None):
+            raise ValueError("指定一个任务或执行编号")
+        return self
+
+
+def source_key(source):
+    if hasattr(source, "context_id"):
+        return source.execution_id, source.context_id
+    return source.execution_id, source.reference.get("reference_id") or source.reference.get("context_id")
+
+
 class InvestigationAgent:
     def __init__(self, client: OpenAI, model: str, *, tool_model, skill_directory=None):
         from risk_platform.agents.skills import SkillDirectory
@@ -159,64 +223,174 @@ class InvestigationAgent:
         if self.definitions.keys() - TASK_TOOLS.keys():
             raise ValueError("部署子 Agent 缺少注册的任务工具")
 
-    def observe_round(self, plan, results, *, planning_input=None, previous_observations=(), available_capabilities=(), skill_materials=(), agent_results=(), case_reference=None):
-        """只解释本轮真实结果；系统会再次校验所有引用，不赋予当前根因结论资格。"""
+    async def observe_round(self, plan, results, *, model_step, planning_input=None,
+                            previous_tasks=(), observation_sources=None, read_prior=None,
+                            previous_observations=(), available_capabilities=(), skill_materials=(),
+                            agent_results=(), case_reference=None):
+        """本轮仅允许补读正式执行，逐次保存响应，最后交由节点复核。"""
+        from risk_platform.execution.agent_contracts import AgentResult
         from risk_platform.workflow.observation import (
-            ObservationDraft, ObservationResponseError, build_observation_input, project_tool_results,
+            ObservationDraft, ObservationReply, ObservationResponseError, project_tool_results, page_items,
         )
-        from risk_platform.core.token_budget import request_tokens, check_request_budget
+        from risk_platform.core.token_budget import (
+            request_tokens, check_request_budget, project_read_messages, ContextBudgetExceeded,
+        )
+        from risk_platform.core.working_memory import project_memory
+        from langchain_core.utils.function_calling import convert_to_openai_function
 
-        payload = build_observation_input(plan, results, planning_input=planning_input,
-            previous_observations=previous_observations, available_capabilities=available_capabilities)
-        payload["agent_results"] = [r.model_dump(mode="json") if hasattr(r, "model_dump") else r for r in agent_results]
-        payload["method_materials_not_case_evidence"] = list(skill_materials)
+        outcomes = [AgentResult.model_validate(item) for item in agent_results]
+        tasks = {r.task_id: r.execution_refs for r in outcomes}
+        cited = {source_key(src) for r in outcomes for f in r.findings for src in f.sources}
+        rows = project_tool_results(results, max_tokens=None)
+        by_id = {row["execution_id"]: row for row in rows}
+        evidence = []
+        for row in rows:
+            items = [i for i in row["items"] if (row["execution_id"], i["reference_id"]) in cited]
+            if items:
+                evidence.append(row | dict(items=items, omitted_items=len(row["items"])-len(items)))
+        from risk_platform.memory.investigation_memory import round_index
+        history = []
+        prior_tasks = {(t["round_id"], t["task_id"]): t for t in previous_tasks}
+        origins = {}
+        for observation_record in previous_observations:
+            old = observation_record.model_dump(mode="json")
+            group = [t for t in previous_tasks if t["observation_id"] == old["observation_id"]]
+            index_fields = round_index(old, group, (observation_sources or {}).get(old["observation_id"]))
+            for ref in index_fields["task_refs"]:
+                for eid in ref["execution_ids"]:
+                    origins.setdefault(eid, index_fields["round_id"])
+            history.append(old | index_fields)
+        payload = dict(original_input=planning_input.model_dump(mode="json") if planning_input else None,
+            previous_observations=history, available_capabilities=list(available_capabilities),
+            goal=plan.goal, tasks=[dict(task_id=t.task_id, objective=t.objective,
+                expected_result=t.expected_result) for t in plan.tasks],
+            agent_results=[r.model_dump(mode="json", include={
+                "task_id", "status", "findings", "unresolved_questions", "stop_reason"}) |
+                dict(execution_count=len(r.execution_refs)) for r in outcomes],
+            executions=evidence, method_materials_not_case_evidence=list(skill_materials))
         if case_reference is not None:
             payload["case_reference"] = case_reference
-        messages = [{"role":"system", "content":OBSERVATION_SYSTEM_PROMPT
-                     + ("\n" + CASE_REFERENCE_RULE if case_reference is not None else "")},
-                    {"role":"user", "content":json.dumps(payload, ensure_ascii=False)}]
-        excess = request_tokens(messages) - 24000
-        if excess > 0:
-            # 保留任务、方法和历史约束，只缩减完整结果项；状态与省略信息不可删除。
-            payload["executions"] = project_tool_results(results, max_tokens=max(1, 8192-excess-128))
-            messages[1]["content"] = json.dumps(payload, ensure_ascii=False)
-        check_request_budget(dict(messages=messages, tools=[]), input_limit=24000,
-                             context_window=32768, output_tokens=4096, safety_tokens=1024)
-        with observation("knowledge-observation", model=self.model, request=True):
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                response_format={"type": "json_object"},
-                max_tokens=16384,
-            )
-            record_usage(response)
-        choice = response.choices[0]
-        content = choice.message.content
-        usage = getattr(response, "usage", None)
-        finish = choice.finish_reason
-        response_shape = dict(
-            finish_reason=finish if finish in (None, "stop", "length", "content_filter", "tool_calls", "function_call") else "other",
-            content_chars=len(content or ""), output_tokens=getattr(usage, "completion_tokens", None),
-            reasoning_tokens=getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None),
-        )
-        if finish != "stop" or not content:
-            raise ObservationResponseError("incomplete_response", response_shape)
-        try:
-            draft = ObservationDraft.model_validate_json(content)
-        except ValidationError as error:
-            issues = [{"type": item["type"], "path": item["loc"][:-1] if item["type"] == "extra_forbidden" else item["loc"]}
-                      for item in error.errors(include_input=False, include_context=False, include_url=False)[:10]]
-            reason = "invalid_json" if issues[0]["type"] == "json_invalid" else "invalid_schema"
-            raise ObservationResponseError(reason, response_shape, issues=issues) from None
-        shown = {item["execution_id"]: {c["reference_id"] for c in item.get("items", [])}
-                 for item in payload["executions"]}
-        for finding in draft.findings:
-            for source in finding.sources:
-                reference = source.reference if hasattr(source, "reference") else {"reference_id": source.context_id}
-                reference_id = reference.get("reference_id") or reference.get("context_id")
-                if reference_id not in shown.get(source.execution_id, set()):
-                    raise ObservationResponseError("reference_not_presented", response_shape)
-        return draft
+        tools = [dict(type="function", function=dict(name=name, description=description,
+                 parameters=convert_to_openai_function(contract)["parameters"]))
+                 for name, description, contract in (
+                     ("submit_observation", "提交本轮综合观察和继续或停止建议", ObservationDraft),
+                     ("read_execution_result", "按任务查执行目录或按执行编号补读，起点从0开始", ObservationRead))]
+        system = dict(role="system", content=OBSERVATION_SYSTEM_PROMPT +
+                      ("\n" + CASE_REFERENCE_RULE if case_reference is not None else ""))
+        dialogue = []
+        for index in range(OBSERVATION_READS + 1):
+            enabled = tools if index < OBSERVATION_READS else tools[:1]
+            base = [system, dict(role="user", content=json.dumps(payload, ensure_ascii=False))]
+            messages = project_memory([*base, *dialogue], 1, "observation_progress")
+            messages = project_read_messages(messages, max_tokens=OBSERVATION_INPUT,
+                tools=enabled, source_fields={"read_execution_result": ("start_item",)},
+                whole_batches=True)
+            # 仅调整本次请求的副本。保留最新观察和已提交的工作记忆。
+            size = request_tokens(messages, enabled)
+            view = json.loads(messages[1]["content"])
+            for old in history[:-1]:
+                if size <= OBSERVATION_INPUT:
+                    break
+                record = dict(round_id=old["round_id"], source_id=old["source_id"],
+                    task_refs=old["task_refs"], execution_summaries=old["execution_summaries"],
+                    knowledge_scope=old["knowledge_scope"],
+                    observation_id=old["observation_id"], status=old["status"],
+                    action=old["action"], statements=[f["statement"] for f in old["findings"]],
+                    unresolved_questions=old["unresolved_questions"], error=old.get("error"),
+                    stop_reason=old.get("stop_reason"))
+                trial = view | dict(previous_observations=[o for o in view["previous_observations"]
+                    if o["observation_id"] != old["observation_id"]],
+                    historical_memory=[*view.get("historical_memory", []), record])
+                candidate = messages.copy()
+                candidate[1] = dict(role="user", content=json.dumps(trial, ensure_ascii=False))
+                cost = request_tokens(candidate, enabled)
+                if cost < size:
+                    messages, size, view = candidate, cost, trial
+            # 移出最大正文，来源仍在任务发现中。补读页优先于首轮材料。
+            while size > OBSERVATION_INPUT and view["executions"]:
+                largest = max(view["executions"], key=lambda e: len(json.dumps(e, ensure_ascii=False)))
+                view["executions"].remove(largest)
+                messages[1] = dict(role="user", content=json.dumps(view, ensure_ascii=False))
+                size = request_tokens(messages, enabled)
+            check_request_budget(dict(messages=messages, tools=enabled), input_limit=OBSERVATION_INPUT,
+                context_window=32768, output_tokens=OBSERVATION_OUTPUT, safety_tokens=1024)
+            shown = list(view["executions"])
+            shown.extend(json.loads(m["content"]) for m in messages if m["role"] == "tool")
+            visible = {(row["execution_id"], item["reference_id"]) for row in shown
+                       if "execution_id" in row for item in row.get("items", [])}
+            request = dict(model=self.model, messages=messages, tools=enabled,
+                           max_tokens=OBSERVATION_OUTPUT)
+            digest = hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+            async def generate():
+                with observation("knowledge-observation", model=self.model, request=True):
+                    response = await asyncio.to_thread(self.client.chat.completions.create, **request)
+                    record_usage(response)
+                choice = response.choices[0]
+                return ObservationReply(finish_reason=choice.finish_reason,
+                    calls=[c.model_dump(mode="json") for c in getattr(choice.message, "tool_calls", None) or ()],
+                    reasoning_content=getattr(choice.message, "reasoning_content", None))
+
+            reply = await model_step(index, digest, generate)
+            shape = dict(finish_reason=reply.finish_reason, call_count=len(reply.calls))
+            if reply.finish_reason != "tool_calls" or len(reply.calls) != 1:
+                raise ObservationResponseError("expected_single_tool_call", shape)
+            call = reply.calls[0]
+            if call.get("type") != "function" or not call.get("id") or not isinstance(call.get("function"), dict):
+                raise ObservationResponseError("invalid_tool_call", shape)
+            name = call["function"]["name"]
+            raw = call["function"]["arguments"]
+            if name == "submit_observation":
+                try:
+                    draft = ObservationDraft.model_validate_json(raw)
+                except ValidationError as error:
+                    reason = "invalid_json" if error.errors()[0]["type"] == "json_invalid" else "invalid_schema"
+                    raise ObservationResponseError(reason, shape) from None
+                if any(source_key(src) not in visible for f in draft.findings for src in f.sources):
+                    raise ObservationResponseError("reference_not_presented", shape)
+                return draft
+            if name != "read_execution_result" or index >= OBSERVATION_READS:
+                raise ObservationResponseError("read_limit_or_unknown_tool", shape)
+            read = ObservationRead.model_validate_json(raw)
+            progress = read.observation_progress
+            if progress and any((s.execution_id, s.reference_id) not in visible
+                                for f in progress.analyses for s in f.sources):
+                raise ObservationResponseError("progress_reference_not_presented", shape)
+            if read.round_id is not None:
+                task = prior_tasks.get((read.round_id, read.task_id))
+                if task is None:
+                    raise ObservationResponseError("unknown_historical_task", shape)
+                units = task["findings"]
+                page = dict(round_id=read.round_id, task_id=read.task_id, items=[], start_item=read.start_item,
+                            objective=task["objective"], unresolved_questions=task["unresolved_questions"])
+            elif read.task_id is not None:
+                if read.task_id not in tasks:
+                    raise ObservationResponseError("unknown_task", shape)
+                units = [{k: by_id[e][k] for k in ("execution_id", "tool_name", "status", "outcome")} |
+                         dict(total_items=len(by_id[e]["items"])) for e in tasks[read.task_id]]
+                page = dict(task_id=read.task_id, items=[], start_item=read.start_item)
+            else:
+                row = by_id.get(read.execution_id)
+                if row is None:
+                    if read.execution_id not in origins:
+                        raise ObservationResponseError("unknown_execution", shape)
+                    prior = await read_prior(read.execution_id)
+                    row, = project_tool_results([prior], max_tokens=None)
+                    row["round_id"] = origins[read.execution_id]
+                units = row["items"]
+                page = {k:v for k,v in row.items() if k not in ("items","omitted_items","next_page_arguments")}
+                page.update(items=[], start_item=read.start_item)
+            page = page_items(page, units, start_item=read.start_item, max_tokens=OBSERVATION_INPUT // 3)
+            args = read.model_dump_json(exclude={"observation_progress"}, exclude_none=True)
+            assistant = dict(role="assistant", tool_calls=[dict(id=call["id"], type="function",
+                function=dict(name=name, arguments=args))], content=(
+                    json.dumps(dict(observation_progress=progress.model_dump()), ensure_ascii=False)
+                    if progress else ""))
+            if reply.reasoning_content:
+                assistant["reasoning_content"] = reply.reasoning_content
+            dialogue.extend([assistant, dict(role="tool", tool_call_id=call["id"],
+                                            content=json.dumps(page, ensure_ascii=False))])
+        raise ContextBudgetExceeded("Observation 补读预算耗尽")
 
     def initial_plan(
         self,
@@ -261,6 +435,8 @@ class InvestigationAgent:
         for call in calls:
             if call.get("type") != "function" or call["function"]["name"] not in TASK_TOOLS:
                 raise ValueError("候选任务不能混入材料读取或未知工具")
+            if call.get("type") != "function" or not call.get("id") or not isinstance(call.get("function"), dict):
+                raise ObservationResponseError("invalid_tool_call", shape)
             name = call["function"]["name"]
             selected.append((name, TASK_TOOLS[name].args_schema.model_validate_json(call["function"]["arguments"])))
         continuations = {item["agent_id"]: item for item in resumable_agents}

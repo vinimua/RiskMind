@@ -19,6 +19,14 @@ class AgentFindingDraft(BaseModel):
     sources: tuple[str, ...] = Field(min_length=1, max_length=32)
 
 
+class TaskProgress(BaseModel):
+    """继续取证时随任意工具调用提交的增量记录，不作为正式证据。"""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    analyses: tuple[AgentFindingDraft, ...] = ()
+    resolved_question_ids: tuple[str, ...] = ()
+    unresolved_questions: tuple[str, ...] = ()
+
+
 class AgentAnswerDraft(AgentAnswer):
     """模型只选择短编号，正式结果由服务端解析引用后生成。"""
     findings: tuple[AgentFindingDraft, ...] = Field(max_length=64)

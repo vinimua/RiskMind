@@ -1,3 +1,5 @@
+import asyncio
+from openai.types.chat import ChatCompletionMessage
 import json
 from types import SimpleNamespace
 
@@ -8,11 +10,17 @@ from risk_platform.workflow.contracts import InvestigationPlan
 from risk_platform.workflow.observation import ObservationResponseError
 
 
-def agent(content, finish="stop"):
+async def model_step(index, digest, generate):
+    return await generate()
+
+
+def agent(content, finish="tool_calls"):
     calls = []
     def create(**kwargs):
         calls.append(kwargs)
-        return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish, message=SimpleNamespace(content=content))])
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason=finish, message=ChatCompletionMessage(
+            role="assistant", content=None, tool_calls=[dict(id="submit",type="function",
+            function=dict(name="submit_observation",arguments=content or ""))]))])
     return InvestigationAgent(SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), "test-model", tool_model=None), calls
 
 
@@ -20,30 +28,30 @@ def test_observation_prompt_and_structured_response():
     content = {"findings": [], "unresolved_questions": [],
                "action": "STOP", "stop_reason": "No further knowledge question"}
     model, calls = agent(json.dumps(content, ensure_ascii=False))
-    result = model.observe_round(InvestigationPlan(goal="背景", tasks=[]), [])
+    result = asyncio.run(model.observe_round(InvestigationPlan(goal="背景", tasks=[]), [], model_step=model_step))
     assert result.stop_reason == content["stop_reason"]
-    assert calls[0]["max_tokens"] == 16384
+    assert calls[0]["max_tokens"] == 4096
     system = calls[0]["messages"][0]["content"]
     assert "历史报告只能解释为历史知识线索" in system and "待分析数据" in system
     assert "该步骤的适用条件" in system and "哪些条件已核对、哪些仍缺证据" in system
     assert "不得虚构来源" in system
     data = json.loads(calls[0]["messages"][1]["content"])
-    assert "output_schema" in data and "actor_id" not in data and "authorize" not in data
+    assert "output_schema" not in data and "actor_id" not in data and "authorize" not in data
 
 
 @pytest.mark.parametrize("content,finish,reason", [
-    (None, "stop", "incomplete_response"), ("", "stop", "incomplete_response"),
-    ("{}", "length", "incomplete_response"), ("not-json", "stop", "invalid_json"),
-    ('{"private-key":"private-value"}', "stop", "invalid_schema"),
+    (None, "stop", "expected_single_tool_call"), ("", "stop", "expected_single_tool_call"),
+    ("{}", "length", "expected_single_tool_call"), ("not-json", "tool_calls", "invalid_json"),
+    ('{"private-key":"private-value"}', "tool_calls", "invalid_schema"),
 ])
 def test_invalid_or_truncated_explanation_not_accepted(content, finish, reason):
     model, _ = agent(content, finish)
     with pytest.raises(ObservationResponseError) as caught:
-        model.observe_round(InvestigationPlan(goal="背景", tasks=[]), [])
+        asyncio.run(model.observe_round(InvestigationPlan(goal="背景", tasks=[]), [], model_step=model_step))
     diagnostic = caught.value.diagnostic
     assert diagnostic["reason"] == reason
     assert diagnostic["finish_reason"] == finish
-    assert diagnostic["content_chars"] == len(content or "")
+    assert diagnostic["call_count"] == 1
     assert "private-key" not in str(diagnostic) and "private-value" not in str(diagnostic)
 
 
@@ -139,9 +147,9 @@ def test_replanning_compacts_older_evidence_without_losing_counterexample(monkey
     counter = dict(statement="另一批次未回升", sources=other["sources"])
     calls = []
     compact = investigation_memory.compact_round
-    def tracked(obs, tasks, source):
+    def tracked(obs, tasks, source, **kwargs):
         calls.append(obs["observation_id"])
-        return compact(obs, tasks, source)
+        return compact(obs, tasks, source, **kwargs)
     monkeypatch.setattr(investigation_memory, "compact_round", tracked)
     opts = dict(previous_observations=[old,recent], observation_sources={"O":"R"},
         previous_tasks=[dict(task_id="T",round_id="R1",observation_id="O",objective="检查KS",expected_result="核对样本"*100,status="COMPLETED",findings=[fact,other,counter],unresolved_questions=["还有漂移吗","复核窗口","复核窗口"],execution_refs=["E"])],

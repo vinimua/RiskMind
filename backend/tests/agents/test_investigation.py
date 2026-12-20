@@ -183,3 +183,21 @@ def test_planning_directory_is_request_scoped():
     assert calls == [[["first"]], [["second"]], []]
     assert "read_skill" not in messages[0]["content"]
     assert any(t["function"]["name"] == "read_execution_result" for t in tools)
+
+def test_planner_sends_one_current_memory_and_preserves_tool_pairs():
+    client = Client(proposal())
+    agent = InvestigationAgent(client, "test-model", tool_model=None)
+    fact = dict(statement="需要验证KS口径", sources=[dict(execution_id="E1", reference_id="P1")])
+    history = []
+    for i, note in enumerate([dict(analyses=[fact], unresolved_questions=["标签成熟了吗？"]),
+                              dict(analyses=[fact], resolved_question_ids=["Q1"])]):
+        history.extend([dict(role="assistant", content=json.dumps(dict(planning_progress=note)),
+                             tool_calls=[dict(id=str(i), type="function", function=dict(name="read_execution_result", arguments="{}"))]),
+                        dict(role="tool", tool_call_id=str(i), content="{}")])
+    agent.initial_plan(request(), agent_catalogue=[], skill_messages=history)
+    sent = client.calls[-1]["messages"]
+    assert json.loads(sent[1]["content"])["working_memory"] == dict(
+        analyses=[dict(id="A1", **fact)], unresolved_questions=[])
+    assert sent[2]["content"] == sent[4]["content"] == ""
+    assert sent[3:] == [history[1], dict(history[2], content=""), history[3]]
+    assert "planning_progress" in history[0]["content"]

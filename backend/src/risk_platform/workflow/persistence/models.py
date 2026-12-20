@@ -156,7 +156,7 @@ class OperationRow(PayloadRow, Base):
                              ["investigation_plans.plan_id", "investigation_plans.investigation_id", "investigation_plans.round_id"]),
         ForeignKeyConstraint(["plan_id", "task_id"], ["investigation_plan_tasks.plan_id", "investigation_plan_tasks.task_id"]),
         CheckConstraint("schema_version IN (1,2,3,4) AND (schema_version = 1 OR created_by IS NOT NULL)", name="ck_ledger_operation_schema"),
-        CheckConstraint("(operation_type = 'OBSERVATION' AND task_id IS NULL) OR "
+        CheckConstraint("(operation_type IN ('OBSERVATION','OBSERVATION_MODEL') AND task_id IS NULL) OR "
                         "(operation_type IN ('QUERY_FORMULATION', 'KNOWLEDGE_EXECUTION', 'TOOL_EXECUTION', 'AGENT_CONTEXT', 'AGENT_MODEL', 'AGENT_RESULT') AND task_id IS NOT NULL)",
                         name="ck_ledger_operation_type"),
         Index("uq_ledger_task_operation", "plan_id", "task_id", "operation_type", "step_id", unique=True,

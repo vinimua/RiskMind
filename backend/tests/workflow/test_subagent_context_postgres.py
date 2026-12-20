@@ -14,6 +14,20 @@ from risk_platform.workflow.persistence import repository as ledger
 def test_current_assignment_precedes_calls_and_projection_survives_replay(database, monkeypatch):
     import asyncio
     monkeypatch.setenv("RISK_SUBAGENT_COMPACT_AT", "1")
+    # 让旧正文大于定位信息和补入的发现，确保这次压缩确实节省预算。
+    from risk_platform.workflow import observation
+    original_projection = observation.project_tool_results
+
+    def large_page(results, **options):
+        pages = original_projection(results, **options)
+        if options.get("include_reference_schema") is False:
+            assert options["max_tokens"] is None
+            for page in pages:
+                for item in page["items"]:
+                    item["details"] = "历史查询明细" * 150
+        return pages
+
+    monkeypatch.setattr(observation, "project_tool_results", large_page)
     agent = Planner()
     retrieval(monkeypatch, agent)
     choose = agent.tool_model.ainvoke
@@ -24,30 +38,58 @@ def test_current_assignment_precedes_calls_and_projection_survives_replay(databa
         assignment = json.loads(messages[1].content)
         assert assignment["task"] and "tool_limits" in assignment
         if len(messages) < 6:
-            return await choose(messages, **options)
+            response = await choose(messages, **options)
+            if len(messages) == 4:
+                response.tool_calls[0]["args"]["task_progress"] = dict(
+                    analyses=[dict(statement="已取得首项材料", sources=["S1"])],
+                    unresolved_questions=["还需要核对第二项吗？"])
+            return response
         assert [m.type for m in messages[2:6]] == ["ai", "tool"] * 2
         if len(messages) == 6:
             old, recent = (json.loads(messages[i].content) for i in (3, 5))
             assert old["execution_id"] and old["body_omitted"] and "items" not in old
             assert recent["items"][0]["source_id"] == "S2"
+            progress = assignment["working_memory"]
+            assert set(progress) == {"analyses", "unresolved_questions"}
+            assert progress["analyses"][0]["statement"] == "已取得首项材料"
+            assert progress["analyses"][0]["sources"][0]["execution_id"] == old["execution_id"]
+            assert progress["unresolved_questions"] == [dict(id="Q1", question="还需要核对第二项吗？")]
+            assert "task_progress" not in messages[4].tool_calls[0]["args"]
             seen.append(assignment["task"])
             source = "S1"  # 故意引用已移出的结果，必须触发修正。
         else:
             assert len(messages) == 7 and "引用未通过校验" in messages[-1].content
             corrected.append(assignment["task"])
             source = "S2"
-        return AIMessage(content=json.dumps(dict(status="COMPLETED",
+        return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED",
             findings=[dict(statement="已取得本次查询结果", sources=[source])],
-            unresolved_questions=[], stop_reason="完成")), response_metadata={"finish_reason":"stop"},
+            unresolved_questions=[], stop_reason="完成"))], response_metadata={"finish_reason":"tool_calls"},
             usage_metadata={"input_tokens":100,"output_tokens":50,"total_tokens":150})
 
     monkeypatch.setattr(agent.tool_model, "ainvoke", inspect)
+    from risk_platform.workflow import phase_execution
+    original = phase_execution.model_phase
+    interrupted = False
+
+    async def stop_after_progress(*args, **kwargs):
+        nonlocal interrupted
+        response, failure = await original(*args, **kwargs)
+        if kwargs["step_id"] == "model-1" and not interrupted:
+            assert "task_progress" in response.tool_calls[0]["args"]
+            interrupted = True
+            raise ProcessLost()
+        return response, failure
+
+    monkeypatch.setattr(phase_execution, "model_phase", stop_after_progress)
     async def scenario():
         async with resources(database, agent, setup=True) as (sessions, _, runner):
             runtime, metrics = await seed(sessions)
             invocation = InvestigationInvocation(runtime=runtime)
+            with pytest.raises(ProcessLost):
+                await runner.ainvoke(context=invocation)
             await runner.ainvoke(context=invocation)
             await runner.ainvoke(context=invocation)
+            assert agent.tool_model.requests == 4
             assert len(seen) == len(set(seen)) == 2
             assert sorted(corrected) == sorted(seen)
             async with sessions() as session:

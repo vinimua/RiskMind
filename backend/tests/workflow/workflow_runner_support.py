@@ -37,7 +37,7 @@ class Agent:
         self.tool_model = KnowledgeModel()
     def initial_plan(self, *_args, **_options):
         raise AssertionError("恢复不得重新规划")
-    def observe_round(self, *_args, **_options):
+    async def observe_round(self, *_args, **_options):
         self.events.append("observation")
         return ObservationDraft(findings=(), unresolved_questions=(), action="STOP", stop_reason="完成")
 
@@ -46,7 +46,7 @@ class KnowledgeModel:
     def bind_tools(self, tools, **options): return self
     async def ainvoke(self, messages, **options):
         if any(m.type == "tool" for m in messages):
-            return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="完成")), response_metadata={"finish_reason":"stop"})
+            return AIMessage(content="", tool_calls=[dict(id="submit", name="submit_task_result", args=dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="完成"))], response_metadata={"finish_reason":"tool_calls"})
         return AIMessage(content="", tool_calls=[dict(id="read", name="knowledge_search", args={"query":"Query task", "top_k":1})], response_metadata={"finish_reason":"tool_calls"})
 
 @asynccontextmanager
@@ -62,7 +62,7 @@ async def resources(url, agent, *, setup=False, task_concurrency=2, round_token_
         await engine.dispose()
 
 
-async def seed(sessions, count=2, suffix=""):
+async def seed(sessions, count=2, suffix="", *, definition=None):
     async with sessions.begin() as session:
         source = InitialPlanningInput(user_query=UserQuery(query="指标为何下降？", model_id="M"),
                                       available_capabilities=["KNOWLEDGE_RETRIEVAL"])
@@ -70,7 +70,7 @@ async def seed(sessions, count=2, suffix=""):
         await ledger.register_round(session, RoundRecord(investigation_id="I"+suffix, round_id="R"+suffix, round_number=1))
         await ledger.accept_plan(session, AcceptedPlan(schema_version=5, investigation_id="I"+suffix, round_id="R"+suffix, plan_id="P"+suffix, plan_version=1,
             plan=InvestigationPlan(goal="调查历史背景", tasks=[InvestigationTask(task_id=f"T{i}", objective="查历史",
-                agent_name="knowledge", agent_definition=Agent().definition, expected_result="线索") for i in range(count)])))
+                agent_name="knowledge", agent_definition=definition or Agent().definition, expected_result="线索") for i in range(count)])))
 
 
 async def context(sessions, actor="A", permission=lambda *_: True, timeout=30, suffix=""):

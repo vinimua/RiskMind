@@ -6,7 +6,9 @@ from risk_platform.execution.tools import ToolCall
 
 
 async def run_phase(produce, **_):
-    return await produce()
+    async def model_step(index, digest, generate):
+        return await generate()
+    return await produce(model_step, None)
 
 
 def tool_call(arguments):

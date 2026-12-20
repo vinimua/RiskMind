@@ -62,6 +62,9 @@ def test_multiple_old_results_can_be_projected_without_orphaning_calls():
     result = project_read_messages(messages,max_tokens=500,source_fields=SOURCES)
     assert all(json.loads(result[i]["content"])["body_omitted"] for i in (1,2))
     assert result[0] == call and result[-1] == messages[-1]
+    grouped = project_read_messages(messages, max_tokens=request_tokens(messages)-1,
+                                    source_fields=SOURCES, whole_batches=True)
+    assert grouped == result
 
 
 def test_planning_restore_uses_committed_projection_and_keeps_source():
@@ -150,3 +153,51 @@ def test_planning_rebuilds_from_original_events_without_generated_summary():
     events = [dict(kind="model", messages=pair[:1]), dict(kind="read", messages=pair[1:]),
               dict(kind="context", through=2, summary="STALE", omitted_calls=[])]
     assert planning_messages(events) == pair
+
+def test_planning_progress_schema_and_batch_projection():
+    from risk_platform.agents.investigation import planning_instructions
+    from risk_platform.workflow.planning import record_planning_progress
+    system, tools = planning_instructions([dict(name="quality", description="检查质量")])
+    assert "planning_progress" in system
+    assert {t["function"]["name"] for t in tools} == {"read_skill","read_execution_result"}
+    for tool in tools:
+        params = tool["function"]["parameters"]
+        assert "planning_progress" in params["properties"]
+        assert "planning_progress" not in params.get("required", [])
+    method = dict(kind="METHOD_NOT_CASE_EVIDENCE", name="quality", resource="SKILL.md",
+                  digest="abc", content="method "*1000)
+    visible = read_pair("m", "read_skill", method) + read_pair("r", "read_execution_result",
+        dict(execution_id="E", items=[dict(reference_id="P", content="value")]))
+    fact = dict( statement="核实到数值", sources=[dict(execution_id="E", reference_id="P")])
+    calls = []
+    for i, note in enumerate([dict(selected_methods=[dict(tool_call_id="m",reason="查质量")]),
+                              dict(analyses=[fact], unresolved_questions=["数据完整吗？"]),
+                              dict(analyses=[dict(statement="错误",sources=[dict(execution_id="m",reference_id="P")])]),
+                              dict(selected_methods=[dict(tool_call_id="r",reason="错误")])]):
+        calls.append(dict(id=str(i), type="function", function=dict(name="read_execution_result",
+            arguments=json.dumps(dict(execution_id="E", planning_progress=note)))))
+    original = dict(role="assistant", tool_calls=calls)
+    result = record_planning_progress(original, visible)
+    payload = json.loads(result["content"])
+    assert payload["invalid_progress_calls"] == ["0","2","3"]
+    assert payload["planning_progress"]["analyses"] == [fact]
+    assert "selected_methods" not in payload["planning_progress"]
+    assert all(json.loads(c["function"]["arguments"]) == {"execution_id":"E"} for c in result["tool_calls"])
+    events = [dict(kind="read", messages=visible), dict(kind="model",messages=[result]),
+              dict(kind="context", omitted_calls=["m","r"])]
+    restored = planning_messages(events)
+    assert restored[-1] == result
+    assert json.loads(record_planning_progress(original, restored)["content"])["invalid_progress_calls"] == ["0","1","2","3"]
+
+def test_planning_memory_is_independent_of_tool_body():
+    from risk_platform.core.working_memory import project_memory
+    note = dict(statement="需核查新版", sources=[dict(execution_id="E",reference_id="P")])
+    history = [dict(role="user",content="{}"),dict(role="tool",content="{}"),
+               dict(role="assistant",tool_calls=[dict(id="c")],
+                    content=json.dumps(dict(planning_progress=dict(analyses=[note]))))]
+    for page in [dict(items=[dict(reference_id="P",content="旧版")]),dict(body_omitted=True)]:
+        history[1]["content"] = json.dumps(dict(page,execution_id="E"))
+        view = project_memory(history,0,"planning_progress")
+        assert json.loads(view[0]["content"])["working_memory"] == dict(
+            analyses=[dict(id="A1", **note)], unresolved_questions=[])
+        assert view[2]["content"] == ""

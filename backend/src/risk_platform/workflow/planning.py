@@ -70,6 +70,54 @@ def planning_methods(events):
     return list(materials.values())
 
 
+def record_planning_progress(message, visible_messages):
+    """在模型事件提交前分离读取参数与笔记，仅按本次已展示的正文核验引用。"""
+    from risk_platform.agents.investigation import PlanningProgress
+
+    items = set()
+    for previous in visible_messages:
+        if previous.get("role") != "tool":
+            continue
+        page = json.loads(previous["content"])
+        if page.get("error") or page.get("body_omitted"):
+            continue
+        if page.get("execution_id"):
+            items.update((page["execution_id"], item["reference_id"]) for item in page.get("items", []))
+
+    calls, invalid = [], []
+    notes = dict(analyses=[], resolved_question_ids=[], unresolved_questions=[])
+    for call in message["tool_calls"]:
+        function = call["function"]
+        try:
+            args = json.loads(function["arguments"])
+        except (ValueError, TypeError):
+            args = None
+        if not isinstance(args, dict) or "planning_progress" not in args:
+            calls.append(call)
+            continue
+        raw = args.pop("planning_progress")
+        calls.append(dict(call, function=dict(function, arguments=json.dumps(args, ensure_ascii=False))))
+        try:
+            progress = PlanningProgress.model_validate(raw)
+            if any((ref.execution_id, ref.reference_id) not in items
+                   for finding in progress.analyses for ref in finding.sources):
+                raise ValueError("规划发现引用不可见")
+        except (KeyError, ValueError):
+            invalid.append(call["id"])
+            continue
+        notes["analyses"].extend(f.model_dump() for f in progress.analyses)
+        notes["resolved_question_ids"].extend(progress.resolved_question_ids)
+        notes["unresolved_questions"].extend(progress.unresolved_questions)
+
+    if not invalid and not any(notes.values()):
+        return dict(message, tool_calls=calls)
+    payload = dict(planning_progress=notes)
+    if invalid:
+        payload["invalid_progress_calls"] = invalid
+        payload["warning"] = "这些调用的笔记格式或来源无效，未采纳。请核实后重新记录。"
+    return dict(message, tool_calls=calls, content=json.dumps(payload, ensure_ascii=False))
+
+
 def planning_messages(events):
     """保存压缩边界、恢复上下文，支持补读 Skill 和已提交执行结果。按已提交边界重建提示副本；原始读取记录始终保留。"""
     messages = [m for event in events if event["kind"] in {"model", "read"}
@@ -270,13 +318,20 @@ async def _planning_turn(invocation, *, sessions, agent, runtime):
             from risk_platform.agents.investigation import (initial_planning_request, PLANNING_INPUT,
                 PLANNING_MARGIN, PLANNING_DIALOGUE)
             base, declarations = initial_planning_request(source, **options, agent_catalogue=snapshot["agents"], skill_catalogue=snapshot["skills"])
-            dialogue_limit = min(PLANNING_DIALOGUE, PLANNING_INPUT - request_tokens(base, declarations) - PLANNING_MARGIN)
+            from risk_platform.core.working_memory import project_memory
+            base_tokens = request_tokens(base, declarations)
+            dialogue_limit = min(PLANNING_DIALOGUE, PLANNING_INPUT - base_tokens - PLANNING_MARGIN)
+
+            def dialogue_tokens(history):
+                rendered = project_memory([*base, *history], 1, "planning_progress")
+                return request_tokens(rendered, declarations) - base_tokens
+
             if dialogue_limit <= 0:
                 raise ContextBudgetExceeded("当前正式规划材料没有可用读取空间")
             messages = planning_messages(events)
-            projected = project_read_messages(messages, max_tokens=dialogue_limit, source_fields={
+            projected = project_read_messages(messages, max_tokens=dialogue_limit, whole_batches=True, measure=dialogue_tokens, source_fields={
                 "read_skill":("name", "resource", "digest"), "read_execution_result":("execution_id",)})
-            if request_tokens(projected) > dialogue_limit:
+            if dialogue_tokens(projected) > dialogue_limit:
                 raise ContextBudgetExceeded("移出可补读正文后，完整规划交互仍超过预算")
             if projected != messages:
                 omitted = [m["tool_call_id"] for m in projected if m.get("role") == "tool"
@@ -340,8 +395,9 @@ async def _planning_turn(invocation, *, sessions, agent, runtime):
                     event["proposal"] = proposal
             else:
                 candidate = None
+                value = record_planning_progress(value, messages)
                 event = dict(kind="model", messages=[value],
-                    read_budget=max(0, PLANNING_INPUT - request_tokens([*base, *messages, value], declarations) - PLANNING_MARGIN))
+                    read_budget=max(0, PLANNING_INPUT - base_tokens - dialogue_tokens([*messages, value]) - PLANNING_MARGIN))
         except Exception as error:
             if (proposal is not None and isinstance(error, ValueError)
                     and not isinstance(error, (ledger.LedgerIntegrityError, ledger.LedgerConflictError))

@@ -94,7 +94,11 @@ async def read_observations(sessions, runtime, observation_ids=None):
                 timeout_seconds=runtime.timeout_seconds)
             for result in await ledger._observation_results(session, operation):
                 _check_registered_result(result, historical)
-            observations.append(ledger.read_artifact(row).observation)
+            from risk_platform.workflow.access import authorized_prior_results
+            from risk_platform.workflow.observation import historical_ids
+            observation = ledger.read_artifact(row).observation
+            await authorized_prior_results(session, operation, historical, historical_ids(observation))
+            observations.append(observation)
     return observations
 
 
