@@ -27,13 +27,12 @@ def test_final_answer_is_not_repeated_and_budget_result_is_preserved(final, monk
     monkeypatch.setattr(history.ledger, "read_operation", lambda row: row)
     monkeypatch.setattr(history.ledger, "read_artifact", lambda row: row)
     plan = SimpleNamespace(plan_id="P", plan=SimpleNamespace(goal="总目标"))
-    messages, shown = asyncio.run(history.history_messages(SimpleNamespace(execute=execute), [(previous, plan, outcome, {})]))
+    messages = asyncio.run(history.history_messages(SimpleNamespace(execute=execute), [(previous, plan, outcome, {})]))
     content = "\n".join(m.content for m in messages)
     assert content.count("FINAL_MARKER") == 1
     assert "METHOD_BODY" not in content
     assert json.loads(messages[0].content)["method_refs"][0]["digest"] == method["digest"]
     assert len(messages) == 2
-    assert shown == {}
 
 
 def test_history_projection_once_produces_messages_and_reference_scope(monkeypatch):
@@ -53,35 +52,21 @@ def test_history_projection_once_produces_messages_and_reference_scope(monkeypat
     monkeypatch.setattr(history.ledger, "read_operation", lambda row: row)
     monkeypatch.setattr(history.ledger, "read_artifact", lambda row: row)
     monkeypatch.setattr(history, "project_tool_results", project)
-    messages, shown = asyncio.run(history.history_messages(SimpleNamespace(execute=execute),
+    messages = asyncio.run(history.history_messages(SimpleNamespace(execute=execute),
         [(previous, plan, outcome, {"tool-0": SimpleNamespace(execution=result)})]))
     assert projections == [result]
     page = json.loads(next(m.content for m in messages if m.type == "tool"))
-    assert shown == {page["execution_id"]: {item["reference_id"] for item in page["items"]}}
-
-
-@pytest.mark.parametrize("had_final_answer", [True, False])
-def test_covered_final_answer_is_not_reintroduced_but_uncovered_budget_outcome_remains(had_final_answer):
-    previous = SimpleNamespace(task_id="T1", objective="旧任务", expected_result="目标", agent_materials=())
-    plan = SimpleNamespace(plan_id="P", plan=SimpleNamespace(goal="目标"))
-    outcome = AgentResult(task_id="T1", agent_name="agent", status="PARTIAL", findings=(),
-        unresolved_questions=(), stop_reason="OUTCOME_MARKER", execution_refs=(), model_calls=1,
-        tool_calls=0 if had_final_answer else 1, tokens_used=1)
-    async def execute(*args):
-        return []
-    async def scalar(*args):
-        return had_final_answer
-    context = dict(summary="已总结旧交互", through=dict(task_id="T1", step=0))
-    messages, _ = asyncio.run(history.history_messages(SimpleNamespace(execute=execute, scalar=scalar),
-        [(previous, plan, outcome, {})], context=context))
-    assert any(m.type == "ai" and "OUTCOME_MARKER" in m.content for m in messages) is not had_final_answer
+    from risk_platform.workflow.subagent_context import number_sources, source_references
+    number_sources(messages, {})
+    assert source_references(messages)["S1"] == dict(execution_id=page["execution_id"],
+        reference={"reference_id": page["items"][0]["reference_id"]})
 
 
 @pytest.mark.parametrize("known", [True, False])
 def test_context_authorization_reuses_validated_history_sources_without_second_chain_walk(monkeypatch, known):
     from risk_platform.workflow import access
     from risk_platform.workflow.persistence.contracts import OperationType
-    task = SimpleNamespace(task_id="T2", resume_from="R1")
+    task = SimpleNamespace(task_id="T2", resume_from="R1", agent_arguments=None)
     plan = SimpleNamespace(plan=SimpleNamespace(tasks=[task]))
     source = SimpleNamespace(execution_id="E1")
     checks = []
@@ -130,5 +115,5 @@ def test_remote_authorization_wait_rechecks_local_access(monkeypatch):
     monkeypatch.setattr(history, "authorize_history", local)
     monkeypatch.setattr("risk_platform.execution.tools.tool_definition", lambda _: SimpleNamespace(authorize_reuse=remote))
     with pytest.raises(PermissionError):
-        asyncio.run(history.load_authorized_history(sessions, object(), runtime=SimpleNamespace(timeout_seconds=5)))
+        asyncio.run(history.load_authorized_history(sessions, SimpleNamespace(agent_id="agent-1"), runtime=SimpleNamespace(timeout_seconds=5)))
     assert state["checks"] == 2

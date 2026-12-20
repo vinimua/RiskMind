@@ -180,7 +180,7 @@ def test_numeric_tool_persists_and_reopens_without_execution(database, monkeypat
             async with sessions.begin() as session:
                 await ledger.register_investigation(session, InvestigationRecord(investigation_id="I", created_by="A", planning_input=source))
                 await ledger.register_round(session, RoundRecord(investigation_id="I", round_id="R", round_number=1))
-                await ledger.accept_plan(session, AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
+                await ledger.accept_plan(session, AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1,
                     plan=InvestigationPlan(goal="Read numeric result", tasks=[InvestigationTask(task_id="T", objective="Read", expected_result="Value", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)}))])))
             first = await runner.ainvoke(plan_id="P", context=InvestigationInvocation(runtime=await runtime(sessions)))
             assert first["observation"].status == "SUCCEEDED"
@@ -271,7 +271,7 @@ def test_observation_drives_successor_and_recovers_transition(database, monkeypa
             async with sessions.begin() as session:
                 await ledger.register_investigation(session, InvestigationRecord(investigation_id="I", created_by="A", planning_input=source))
                 await ledger.register_round(session, RoundRecord(investigation_id="I", round_id="R", round_number=1))
-                await ledger.accept_plan(session, AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
+                await ledger.accept_plan(session, AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1,
                     plan=InvestigationPlan(goal="Read", tasks=[InvestigationTask(task_id="T", objective="Read", expected_result="Value", agent_name="knowledge", agent_definition=knowledge_definition().model_copy(update={"tools": ("test_numeric_read",)}))])))
             if interrupt_transition is True or interrupt_transition == "after_plan":
                 with pytest.raises(ProcessLost):

@@ -1,9 +1,9 @@
 """任务执行与结果解释；正式图根据已接受推进决定回到计划准备节点。"""
 
 import asyncio
+import logging
 
 from openai import APITimeoutError, APIConnectionError, APIStatusError
-from pydantic import ValidationError
 from risk_platform.core.token_budget import ContextBudgetExceeded
 
 from risk_platform.agents.investigation import InvestigationAgent
@@ -13,10 +13,11 @@ from risk_platform.workflow.runtime import InvestigationRuntimeContext, Investig
 from risk_platform.workflow.contracts import InitialPlanningInput, InvestigationPlan, TaskStatus
 from risk_platform.workflow.state import InvestigationState
 from risk_platform.workflow.observation import (
-    complete_observation, inconclusive_observation, summarize_executions,
+    ObservationIntegrityError, ObservationResponseError, complete_observation, inconclusive_observation, summarize_executions,
     validate_round_inputs,
 )
 
+logger = logging.getLogger(__name__)
 
 
 def _business_model(model, value):
@@ -54,8 +55,14 @@ async def task_execution(state, *, investigation_agent, call, sessions):
                         ControlledActionRow.status.in_(("EXECUTING", "UNCERTAIN"))))
                     if unknown is None:
                         await require_active(session, accepted.plan_id, task.task_id)
-                return await execute_task(task, source, goal=plan.goal,
+                dependencies = dict(task=task, planning_input=source, goal=plan.goal,
                     agent=investigation_agent, call=call, sessions=sessions, budget=accepted.subagent_budget)
+                if task.agent_arguments is None:
+                    # v5 正式任务未保存工具参数，继续同一执行器及原固定输入。
+                    return await execute_task(**dependencies)
+                from risk_platform.agents.task_tools import TASK_TOOLS
+                return await TASK_TOOLS[task.agent_name].ainvoke(task.agent_arguments,
+                    config={"configurable": dependencies})
             except TaskCancelled:
                 return await cancelled_outcome(sessions, call, task, model_name=investigation_agent.model
                     if task.agent_definition.model == "inherit" else task.agent_definition.model)
@@ -115,6 +122,7 @@ async def observation(state: InvestigationState, *, investigation_agent: Investi
             investigation_agent=investigation_agent, timeout_seconds=runtime_context.timeout_seconds,
             previous_observations=previous_observations,
             skill_materials=skill_materials, agent_results=state["agent_results"],
+            investigation_id=runtime_context.investigation.investigation_id, round_id=runtime_context.round.round_id,
             available_capabilities=tuple(capability for capability in planning_input.available_capabilities
                 if any(tool_definition(binding.name).capability == capability for binding in runtime_context.tools)),
         )
@@ -148,8 +156,12 @@ async def observation(state: InvestigationState, *, investigation_agent: Investi
 async def _interpret_observation(
     plan, results, *, planning_input, investigation_agent: InvestigationAgent,
     timeout_seconds, previous_observations=(), available_capabilities=(), skill_materials=(), agent_results=(),
+    investigation_id=None, round_id=None,
 ):
     """解释已校验的本轮结果并验证引用；材料不足或模型失败时返回不确定。"""
+    from risk_platform.core.case_reference import resolve_case_reference
+    query = planning_input.user_query
+    reference = resolve_case_reference(query.query, investigation_id=investigation_id) if query else None
     summaries, _ = summarize_executions(results)
     if not any(item.outcome in ("RESULT_AVAILABLE",) for item in summaries):
         from risk_platform.execution.agent_contracts import AgentResult
@@ -159,6 +171,7 @@ async def _interpret_observation(
             results, "NO_KNOWLEDGE_AVAILABLE", "本轮没有可用于解释的知识，未调用解释模型" +
             ("；正式任务状态：" + statuses if statuses else ""),
         )
+    validation_stage = "model_response"
     try:
         async with asyncio.timeout(timeout_seconds):
 #             同时提供：
@@ -172,15 +185,24 @@ async def _interpret_observation(
                 planning_input=planning_input.model_copy(deep=True),
                 previous_observations=previous_observations, agent_results=agent_results,
                 available_capabilities=available_capabilities,
+                **({"case_reference": reference} if reference is not None else {}),
                 **({"skill_materials": skill_materials} if skill_materials else {}),
             )
             # 完成正式 Observation 的构造和来源校验。
+        validation_stage = "formal_observation"
         output = complete_observation(results, draft)
     except ContextBudgetExceeded:
         output = inconclusive_observation(results, "OBSERVATION_INPUT_BUDGET_EXCEEDED", "工具结果超出解释输入预算，未形成结论")
     except (TimeoutError, APITimeoutError):
         output = inconclusive_observation(results, "OBSERVATION_TIMEOUT", "本轮知识解释超时")
-    except (ValidationError, ValueError):
+    except ValueError as error:
+        diagnostic = {"reason": type(error).__name__}
+        if isinstance(error, ObservationResponseError):
+            diagnostic = error.diagnostic
+        elif isinstance(error, ObservationIntegrityError):
+            diagnostic = {"reason": error.reason}
+        logger.warning("observation_validation_failed investigation=%s round=%s stage=%s diagnostic=%s",
+                       investigation_id, round_id, validation_stage, diagnostic)
         output = inconclusive_observation(results, "OBSERVATION_INVALID", "本轮知识解释结构或来源引用不合法")
     except (APIConnectionError, APIStatusError):
         output = inconclusive_observation(results, "OBSERVATION_DEPENDENCY_FAILURE", "知识解释服务未能完成请求")

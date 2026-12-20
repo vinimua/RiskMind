@@ -5,8 +5,6 @@ tools:
   - list_metric_definitions
   - query_model_metrics
 model: inherit
-skills:
-  - performance-investigation
 max_model_calls: 8
 max_tool_calls: 12
 max_tokens: 20000

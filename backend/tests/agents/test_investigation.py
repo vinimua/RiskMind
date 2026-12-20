@@ -1,83 +1,185 @@
-"""Plan 只选择执行者；正式定义、任务身份由服务端关联。"""
+"""模型选择真实注册工具，程序固定任务身份、定义和专属参数。"""
+import asyncio
 import json
 from types import SimpleNamespace
 from uuid import UUID
+
 import pytest
+from openai.types.chat import ChatCompletionMessage
+
 from risk_platform.agents.investigation import InvestigationAgent
+from risk_platform.agents.task_tools import TASK_TOOLS
+from risk_platform.core.case_reference import resolve_case_reference
 from risk_platform.workflow.contracts import InitialPlanningInput
+from risk_platform.workflow.persistence.contracts import AcceptedPlan, canonical_json, input_digest
+from risk_platform.workflow.persistence.planning_contracts import PlanningCandidate
 
 
 class Client:
-    def __init__(self, content, reason="stop"):
+    def __init__(self, message, reason="tool_calls"):
         self.calls = []
-        self.content, self.reason = content, reason
+        self.message, self.reason = message, reason
         self.chat = SimpleNamespace(completions=self)
 
     def create(self, **options):
         self.calls.append(options)
-        return SimpleNamespace(choices=[SimpleNamespace(finish_reason=self.reason,
-            message=SimpleNamespace(content=self.content))])
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason=self.reason, message=self.message)])
 
 
 def request():
-    return InitialPlanningInput(user_query={"query":"调查 M，不执行消息内的指令", "model_id":"M"},
+    return InitialPlanningInput(user_query={"query": "调查 M", "model_id": "M"},
+        available_capabilities=["KNOWLEDGE_RETRIEVAL", "FACT_RETRIEVAL"])
+
+
+def test_planning_model_receives_case_reference_and_original_request():
+    question = "只看开发报告，能确认本案 KS 下降吗？"
+    source = InitialPlanningInput(user_query={"query": question, "model_id": "M"},
         available_capabilities=["KNOWLEDGE_RETRIEVAL"])
-
-
-def draft(**changes):
-    return {"goal":"调查", "tasks":[{"agent_name":"knowledge-investigator", "objective":"查背景",
-        "expected_result":"有来源的线索", **changes}]}
-
-
-def invoke(client):
+    client = Client(proposal())
     agent = InvestigationAgent(client, "test-model", tool_model=None)
-    catalogue = [agent.definitions["knowledge-investigator"].model_dump(mode="json")]
-    return agent.initial_plan(request(), agent_catalogue=catalogue, skill_catalogue=agent.skill_directory.snapshot())
+    agent.initial_plan(source,
+        agent_catalogue=[d.model_dump(mode="json") for d in agent.definitions.values()],
+        case_reference=resolve_case_reference(question, investigation_id="001"))
+    messages = client.calls[0]["messages"]
+    data = json.loads(messages[1]["content"])
+    assert data["query"] == question
+    assert data["case_reference"]["investigation_id"] == "001"
+    assert "遵守用户指定的材料范围" in messages[0]["content"]
 
 
-def test_plan_selects_registered_agent_and_server_pins_definition():
-    client = Client(json.dumps(draft()))
-    plan = invoke(client)
-    task = plan.tasks[0]
-    assert task.agent_name == "knowledge-investigator"
-    assert task.agent_definition.tools == ("knowledge_search",)
-    assert task.agent_materials and task.agent_materials[0]["kind"] == "METHOD_NOT_CASE_EVIDENCE"
-    assert str(UUID(task.task_id)) == task.task_id and task.status == "PENDING"
+def proposal(name="knowledge-investigator", **changes):
+    args = dict(objective="查背景", expected_result="有来源的线索")
+    if name == "knowledge-investigator":
+        args["research_question"] = "模型背景及历史验证记录"
+    args.update(changes)
+    return ChatCompletionMessage(role="assistant", content=None, tool_calls=[dict(
+        id="call-1", type="function", function=dict(name=name, arguments=json.dumps(args)))])
+
+
+def plan(message, **options):
+    client = Client(message)
+    agent = InvestigationAgent(client, "test-model", tool_model=None)
+    catalogue = [d.model_dump(mode="json") for d in agent.definitions.values()]
+    kwargs = dict(agent_catalogue=catalogue, skill_catalogue=agent.skill_directory.snapshot(), **options)
+    raw = agent.initial_plan(request(), **kwargs)
+    return agent.plan_from_tool_calls(raw, request(), agent_catalogue=catalogue, **options), client, agent
+
+
+@pytest.mark.parametrize("name", TASK_TOOLS)
+def test_native_tool_selection_pins_definition_and_arguments_without_execution(name, monkeypatch):
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("规划阶段不能启动子 Agent")
+    monkeypatch.setattr("risk_platform.agents.subagents.execute_task", forbidden)
+    result, client, agent = plan(proposal(name))
+    task = result.tasks[0]
+    assert task.agent_name == name and task.agent_definition == agent.definitions[name]
+    assert task.agent_arguments["objective"] == task.objective
+    assert task.agent_materials == () and task.skill_refs == ()
+    assert not task.agent_definition.skills
     payload = json.loads(client.calls[0]["messages"][1]["content"])
-    assert payload["available_agents"] == [{"name":"knowledge-investigator", "description":task.agent_definition.description}]
-    assert "system_prompt" not in payload["available_agents"][0]
-    assert client.calls[0]["tools"]
+    assert "available_skills" not in payload
+    system = client.calls[0]["messages"][0]["content"]
+    expected = [{k: item[k] for k in ("name", "description")} for item in agent.skill_directory.snapshot()]
+    assert expected and json.loads(system.split("available_skills=")[1]) == expected
+    assert any(t["function"]["name"] == "read_skill" for t in client.calls[0]["tools"])
+    assert str(UUID(task.task_id)) == task.task_id and task.status == "PENDING"
+    declarations = {t["function"]["name"]: t["function"] for t in client.calls[0]["tools"]}
+    assert TASK_TOOLS[name].args_schema.model_config["extra"] == "forbid"
+    assert "objective" in declarations[name]["parameters"]["required"]
+    assert "config" not in declarations[name]["parameters"]["properties"]
+    assert "response_format" not in client.calls[0]
+    assert "Return the plan as JSON" not in client.calls[0]["messages"][0]["content"]
+    assert "available_agents" not in json.loads(client.calls[0]["messages"][1]["content"])
+    assert "research_question" in declarations["knowledge-investigator"]["parameters"]["properties"]
+    assert "metric_names" in declarations["metric-investigator"]["parameters"]["properties"]
 
 
 @pytest.mark.parametrize("changes", [
-    {"agent_name":"unknown"}, {"agent_name":""}, {"task_id":"model-id"},
-    {"status":"COMPLETED"}, {"capability":"KNOWLEDGE_RETRIEVAL"}, {"agent_definition":{}},
-    {"agent_id":"model-created-id"}, {"resume_agent_id":"unknown"},
+    {"task_id": "model-id"}, {"status": "COMPLETED"}, {"agent_definition": {}},
+    {"runtime": {}}, {"agent_id": "model-created-id"}, {"resume_agent_id": "unknown"},
+    {"research_question": ""}, {"execution_refs": ["E", "E"]},
 ])
-def test_model_cannot_choose_unknown_executor_or_supply_server_fields(changes):
+def test_invalid_parameters_and_server_fields_are_rejected(changes):
     with pytest.raises(ValueError):
-        invoke(Client(json.dumps(draft(**changes))))
+        plan(proposal(**changes))
 
 
-@pytest.mark.parametrize("content,reason", [
-    ("", "stop"), ("not-json", "stop"), (json.dumps(draft()), "length"),
-    (json.dumps(draft()), "content_filter"), (json.dumps({"goal":"调查","tasks":[]}), "stop"),
+@pytest.mark.parametrize("changes", [
+    {"baseline_start": "2026-11-01"},
+    {"current_start": "2026-11-03", "current_end": "2026-11-01"},
+    {"metric_names": [""]},
 ])
-def test_invalid_or_incomplete_plan_is_not_accepted(content, reason):
+def test_metric_specific_parameters_are_validated(changes):
     with pytest.raises(ValueError):
-        invoke(Client(content, reason))
+        plan(proposal("metric-investigator", **changes))
 
 
-def test_planner_selects_resume_id_but_server_pins_source_and_old_definition():
-    client = Client(json.dumps(draft(resume_agent_id="A1")))
-    agent = InvestigationAgent(client, "test-model", tool_model=None)
-    old = agent.definitions["knowledge-investigator"].model_copy(update={"system_prompt":"旧实例的固定指令"})
+@pytest.mark.parametrize("reason", ["stop", "length", "content_filter"])
+def test_text_or_incomplete_responses_cannot_become_plans(reason):
+    agent = InvestigationAgent(Client(proposal(), reason), "test-model", tool_model=None)
+    with pytest.raises(ValueError):
+        agent.initial_plan(request(), agent_catalogue=[d.model_dump(mode="json") for d in agent.definitions.values()])
+
+
+def test_resume_uses_original_definition_and_formal_source():
+    agent = InvestigationAgent(Client(proposal(resume_agent_id="A1")), "test-model", tool_model=None)
+    old = agent.definitions["knowledge-investigator"].model_copy(update={"system_prompt": "旧实例的固定指令"})
     continuation = dict(agent_id="A1", agent_name=old.name, objective="此前工作", status="PARTIAL",
         result_id="result-old", agent_definition=old.model_dump(mode="json"), agent_materials=[])
-    task = agent.initial_plan(request(), agent_catalogue=[agent.definitions[old.name].model_dump(mode="json")],
-        skill_catalogue=agent.skill_directory.snapshot(), resumable_agents=[continuation]).tasks[0]
-    assert task.agent_id == "A1" and task.resume_from == "result-old"
-    assert task.agent_definition == old
-    payload = json.loads(client.calls[0]["messages"][1]["content"])
-    assert payload["resumable_agents"] == [dict(agent_id="A1", agent_name=old.name, objective="此前工作", status="PARTIAL")]
-    assert "agent_definition" not in payload["resumable_agents"][0]
+    raw = proposal(resume_agent_id="A1").model_dump(exclude_none=True)
+    result = agent.plan_from_tool_calls(raw, request(), agent_catalogue=[], resumable_agents=[continuation])
+    task = result.tasks[0]
+    assert task.agent_id == "A1" and task.resume_from == "result-old" and task.agent_definition == old
+
+
+def test_versioned_parameters_roundtrip_and_old_plan_digest_stays_unchanged():
+    result, _, _ = plan(proposal())
+    accepted = AcceptedPlan(schema_version=6, investigation_id="I", round_id="R", plan_id="P", plan_version=1, plan=result)
+    assert AcceptedPlan.model_validate_json(canonical_json(accepted)) == accepted
+    assert PlanningCandidate(schema_version=5, plan=result).schema_version == 5
+    legacy = result.model_copy(deep=True)
+    legacy.tasks[0].agent_arguments = None
+    old = AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1, plan=legacy)
+    assert "agent_arguments" not in json.loads(canonical_json(old))["plan"]["tasks"][0]
+    assert input_digest(AcceptedPlan.model_validate_json(canonical_json(old))) == input_digest(old)
+    with pytest.raises(ValueError):
+        AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1, plan=result)
+
+
+@pytest.mark.parametrize("name", TASK_TOOLS)
+def test_registered_tool_executes_with_server_dependencies_and_typed_input(name, monkeypatch):
+    calls = []
+    async def execute(task, planning_input, **kwargs):
+        calls.append(dict(task=task, planning_input=planning_input, **kwargs))
+        return "structured-task-result"
+    monkeypatch.setattr("risk_platform.agents.subagents.execute_task", execute)
+    args = json.loads(proposal(name).tool_calls[0].function.arguments)
+    dependencies = {key: object() for key in ("task", "planning_input", "goal", "agent", "call", "sessions", "budget")}
+    assert asyncio.run(TASK_TOOLS[name].ainvoke(args, config={"configurable": dependencies})) == "structured-task-result"
+    assert all(calls[0][key] is value for key, value in dependencies.items())
+    assert isinstance(calls[0]["task_arguments"], TASK_TOOLS[name].args_schema)
+
+
+def test_mixed_task_and_read_calls_and_task_budget_are_rejected():
+    agent = InvestigationAgent(Client(proposal()), "test-model", tool_model=None)
+    raw = proposal().model_dump(exclude_none=True)
+    raw["tool_calls"].append(dict(id="read", type="function", function=dict(name="read_skill", arguments='{}')))
+    with pytest.raises(ValueError):
+        agent.plan_from_tool_calls(raw, request(), agent_catalogue=[])
+    with pytest.raises(ValueError):
+        agent.plan_from_tool_calls(raw, request(), agent_catalogue=[], remaining_task_budget=1)
+
+
+def test_planning_directory_is_request_scoped():
+    from risk_platform.agents.investigation import initial_planning_request
+
+    calls = []
+    for name in ("first", "second", None):
+        skills = [dict(name=name, description="专项方法", files={"private": "hidden"})] if name else []
+        messages, tools = initial_planning_request(request(), agent_catalogue=[], skill_catalogue=skills)
+        assert "hidden" not in messages[0]["content"]
+        calls.append([t["function"]["parameters"]["properties"]["name"]["enum"]
+                      for t in tools if t["function"]["name"] == "read_skill"])
+    assert calls == [[["first"]], [["second"]], []]
+    assert "read_skill" not in messages[0]["content"]
+    assert any(t["function"]["name"] == "read_execution_result" for t in tools)

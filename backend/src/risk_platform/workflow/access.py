@@ -111,11 +111,15 @@ async def _check_registered_operation(session, value, context):
         from risk_platform.workflow.persistence.models import AcceptedPlanRow
         plan = ledger._read(await session.get(AcceptedPlanRow, value.plan_id), AcceptedPlan)
         task = next(t for t in plan.plan.tasks if t.task_id == value.task_id)
+        references = await ledger.referenced_execution_results(session, task, investigation_id=value.investigation_id)
+        for result in references.values():
+            _check_registered_result(result, context)
+        inherited_results.update(references)
         if task.resume_from:
             from risk_platform.workflow.subagent_history import authorize_history
             history, results, _ = await authorize_history(session, task, runtime=context)
             allowed = set(history[-1][2].execution_refs)
-            inherited_results = {result.execution_id: result for result in results if result.execution_id in allowed}
+            inherited_results.update({result.execution_id: result for result in results if result.execution_id in allowed})
     for name, recorded in value.tool_limits.items():
         definition = tool_definition(name)
         if value.capability is not None and definition.capability != value.capability:

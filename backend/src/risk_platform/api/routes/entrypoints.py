@@ -189,9 +189,16 @@ async def conversation_history(conversation_id: str, request: Request,
     from risk_platform.conversations import repository as chat_store
     services = request.app.state.entry_services
     chat_store.authorize(services.authorize_conversation, actor, "chat:read", conversation_id)
+
+    async def authorize_case_followup(case_id):
+        try:
+            return await services.investigation_report(actor, conversation_id, case_id) is not None
+        except (PermissionError, LookupError):
+            return False
+
     async with services.sessions() as session:
-        # 返回普通聊天原文；案件工具结果仍须通过案件授权接口读取。
-        return await invoke(chat_store.history_turns(session, conversation_id, actor, after_turn=after_turn, limit=limit))
+        return await invoke(chat_store.history_turns(session, conversation_id, actor, after_turn=after_turn,
+            limit=limit, authorize_case_followup=authorize_case_followup))
 
 
 @router.get("/actions/{action_id}")

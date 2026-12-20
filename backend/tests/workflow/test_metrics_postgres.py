@@ -60,7 +60,7 @@ def test_metrics_directory_commit_query_result_and_checkpoint_reuse(database, in
                 async with sessions.begin() as s:
                     await ledger.register_investigation(s, InvestigationRecord(investigation_id="I", created_by="A", planning_input=planning))
                     await ledger.register_round(s, RoundRecord(investigation_id="I", round_id="R", round_number=1))
-                    await ledger.accept_plan(s, AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
+                    await ledger.accept_plan(s, AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1,
                         plan=InvestigationPlan(goal="查询指标", tasks=[InvestigationTask(task_id="T", objective="查询样本量",
                             expected_result="带口径与来源的数值", agent_name="knowledge", agent_definition=knowledge_definition())])))
                 if interrupt:

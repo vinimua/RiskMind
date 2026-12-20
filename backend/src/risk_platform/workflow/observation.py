@@ -6,6 +6,7 @@ from uuid import uuid4
 import json
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from risk_platform.execution.contracts import ExecutionStatus, TaskExecutionResult, KnowledgeExecutionPayload
 from risk_platform.knowledge.contracts import KnowledgeSourceRef, _NonBlankString
@@ -19,6 +20,18 @@ TOOL_CONTEXT_TOKENS = 2048
 
 class ObservationIntegrityError(ValueError):
     """本轮输入或解释引用不一致，不接受部分解释。"""
+
+    def __init__(self, message, *, reason="integrity_error"):
+        super().__init__(message)
+        self.reason = reason
+
+
+class ObservationResponseError(ValueError):
+    """只携带可写入内部日志的响应校验信息。"""
+
+    def __init__(self, reason, response_shape, *, issues=()):
+        super().__init__(reason)
+        self.diagnostic = dict(reason=reason, **response_shape, issues=issues)
 
 
 class ObservationContract(BaseModel):
@@ -58,11 +71,11 @@ class ObservationDraft(ObservationContract):
     def validate_decision(self) -> Self:
         questions = [q.strip() for q in self.unresolved_questions]
         if len(questions) != len(set(questions)) or any(len(q) > 2000 for q in questions):
-            raise ValueError("未解决问题不能重复或超过长度限制")
+            raise PydanticCustomError("invalid_unresolved_questions", "未解决问题不能重复或超过长度限制")
         if self.action == "CONTINUE" and (not questions or self.stop_reason is not None):
-            raise ValueError("继续必须有未解决问题，且不能包含停止原因")
+            raise PydanticCustomError("invalid_continue_decision", "继续必须有未解决问题，且不能包含停止原因")
         if self.action == "STOP" and self.stop_reason is None:
-            raise ValueError("停止必须说明原因")
+            raise PydanticCustomError("missing_stop_reason", "停止必须说明原因")
         return self
 
 
@@ -118,17 +131,21 @@ def validate_round_inputs(plan: InvestigationPlan, results: list[TaskExecutionRe
     if any(t.status not in (TaskStatus.COMPLETED, TaskStatus.PARTIAL, TaskStatus.FAILED, TaskStatus.CANCELLED) for t in plan.tasks):
         raise ObservationIntegrityError("解释只能读取已形成任务结果的计划")
     ids = [r.execution_id for r in results]
-    if any(t.resume_from for t in plan.tasks):
+    references = {ref for task in plan.tasks for ref in (task.agent_arguments or {}).get("execution_refs", ())}
+    resumed = any(t.resume_from for t in plan.tasks)
+    uses_history = resumed or bool(references)
+    if uses_history:
         from risk_platform.execution.agent_contracts import AgentResult
         outcomes = [r if isinstance(r, AgentResult) else AgentResult.model_validate(r) for r in agent_results]
         if [r.task_id for r in outcomes] != task_ids or list(dict.fromkeys(
                 ref for r in outcomes for ref in r.execution_refs)) != ids:
-            raise ObservationIntegrityError("续接证据必须与全部任务的正式结果引用顺序一致")
-    if len(set(ids)) != len(ids) or (not any(t.resume_from for t in plan.tasks) and any(r.task_id not in task_ids for r in results)):
+            raise ObservationIntegrityError("历史证据必须与全部任务的正式结果引用顺序一致")
+    if len(set(ids)) != len(ids) or (not resumed and any(
+            r.task_id not in task_ids and r.execution_id not in references for r in results)):
         raise ObservationIntegrityError("执行结果身份重复或不属于本计划")
     order = {task_id: i for i, task_id in enumerate(task_ids)}
     # 续接包含历史任务证据，具体归属及顺序由账本按正式任务结果引用核验。
-    if not any(t.resume_from for t in plan.tasks) and [order[r.task_id] for r in results] != sorted(order[r.task_id] for r in results):
+    if not uses_history and [order[r.task_id] for r in results] != sorted(order[r.task_id] for r in results):
         raise ObservationIntegrityError("工具结果必须按正式任务顺序组织")
     return plan, results
 
@@ -208,6 +225,8 @@ def result_page(result, *, start_item=0, max_tokens=3000):
         payload = definition.result_model.model_validate(
             result.payload.model_dump() if isinstance(result.payload, BaseModel) else result.payload)
         units = definition.to_observation_items(payload)
+        if definition.continuation_arguments and (arguments := definition.continuation_arguments(payload)) is not None:
+            page["next_page_arguments"] = arguments
         identities = [u["reference_id"] for u in units]
         if len(set(identities)) != len(identities) or any(not isinstance(i, str) or not i.strip() for i in identities):
             raise ObservationIntegrityError("结果项引用身份无效")
@@ -257,6 +276,8 @@ def project_tool_results(results, *, max_tokens=TOOL_OBSERVATION_TOKENS,
             payload = definition.result_model.model_validate(
                 result.payload.model_dump() if isinstance(result.payload, BaseModel) else result.payload)
             units = definition.to_observation_items(payload)
+            if definition.continuation_arguments and (arguments := definition.continuation_arguments(payload)) is not None:
+                item["next_page_arguments"] = arguments
             ids = [u["reference_id"] for u in units]
             if any(not isinstance(identity, str) or not identity.strip() for identity in ids) or len(set(ids)) != len(ids):
                 raise ObservationIntegrityError("Duplicate result item identities")
@@ -289,10 +310,10 @@ def validate_observation_draft(draft: ObservationDraft, results):
         seen_sources = set()
         for source in finding.sources:
             if source.execution_id not in by_id:
-                raise ObservationIntegrityError("发现引用不属于当前轮次")
+                raise ObservationIntegrityError("发现引用不属于当前轮次", reason="unknown_execution")
             result = by_id[source.execution_id]
             if result.status != ExecutionStatus.SUCCEEDED:
-                raise ObservationIntegrityError("失败或拒绝执行不能支持发现")
+                raise ObservationIntegrityError("失败或拒绝执行不能支持发现", reason="unsuccessful_execution")
             from risk_platform.execution.tools import tool_definition
             definition = tool_definition(result.tool_name)
             reference = source.reference if isinstance(source, ToolObservationSource) else source.model_dump(
@@ -303,10 +324,10 @@ def validate_observation_draft(draft: ObservationDraft, results):
                 definition.reference_model.model_validate(reference)
                 definition.validate_reference(reference, payload)
             except ValueError as error:
-                raise ObservationIntegrityError("Result reference is not supported by execution") from error
+                raise ObservationIntegrityError("Result reference is not supported by execution", reason="unsupported_reference") from error
             key = (source.execution_id, json.dumps(reference, sort_keys=True))
             if key in seen_sources:
-                raise ObservationIntegrityError("发现中的来源引用不能重复")
+                raise ObservationIntegrityError("发现中的来源引用不能重复", reason="duplicate_reference")
             seen_sources.add(key)
     return draft
 

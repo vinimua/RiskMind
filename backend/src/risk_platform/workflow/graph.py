@@ -36,13 +36,7 @@ def build_investigation_graph(
     # 图层解析可信调用身份；规划与接受由同一个业务入口完成。
     async def plan_node(state: InvestigationState, runtime: Runtime[InvestigationInvocation]):
         call = await planning.current_round_call(state, require_invocation(runtime.context, claimed=True), sessions=session_factory)
-        await call.execution.guard.before_step()
         return await planning.prepare_plan(call.execution, sessions=session_factory, agent=investigation_agent, runtime=call.runtime)
-
-    async def read_node(state: InvestigationState, runtime: Runtime[InvestigationInvocation]):
-        call = await planning.current_round_call(state, require_invocation(runtime.context, claimed=True), sessions=session_factory)
-        await call.execution.guard.before_step()
-        return await planning.read_skill_material(call.execution, sessions=session_factory, agent=investigation_agent, runtime=call.runtime)
 
     async def execute_node(state: InvestigationState, runtime: Runtime[InvestigationInvocation]):
         call = await planning.current_round_call(state, require_invocation(runtime.context, claimed=True), sessions=session_factory)
@@ -72,14 +66,11 @@ def build_investigation_graph(
 
     graph = StateGraph(InvestigationState, context_schema=InvestigationInvocation)
     graph.add_node("prepare_plan", plan_node)
-    graph.add_node("read_skill", read_node)
     graph.add_node("task_execution", execute_node)
     graph.add_node("observation", observe_node)
 
     graph.add_edge(START, "prepare_plan")
-    graph.add_conditional_edges("prepare_plan", lambda state: state["planning_next"], {
-        "read_skill": "read_skill", "task_execution": "task_execution"})
-    graph.add_edge("read_skill", "prepare_plan")
+    graph.add_edge("prepare_plan", "task_execution")
     graph.add_edge("task_execution", "observation")
     graph.add_conditional_edges(
         "observation",

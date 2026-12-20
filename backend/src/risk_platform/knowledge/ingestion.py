@@ -93,6 +93,7 @@ async def rebuild_collection(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     embedding_client: EmbeddingClient | None = None,
     milvus_client: MilvusClient | None = None,
+    hybrid: bool = False,
 ) -> int:
     """用持久化 Child 重建并验收完整的 Milvus collection，不切换线上路由。
 
@@ -104,7 +105,7 @@ async def rebuild_collection(
     _validate_options(collection, batch_size)
     profile = IndexProfile(index_profile)
     # 重建同样必须先检查外部归属，避免 PG 绑定先占用明显不兼容的目标。
-    await _preflight_collection(collection, profile, milvus_client)
+    await _preflight_collection(collection, profile, milvus_client, hybrid=hybrid)
     sessions = session_factory or get_session_factory()
     async with sessions() as session:
         async with session.begin():
@@ -135,7 +136,7 @@ async def rebuild_collection(
                     """来源为空时创建或检查目标 schema/owner，不写入任何 Child。"""
 
                     client = milvus_client or milvus.get_client()
-                    milvus.ensure_collection(client, collection, index_profile=profile)
+                    milvus.ensure_collection(client, collection, index_profile=profile, hybrid=hybrid)
 
                 await milvus.acall(ensure_empty_collection)  # 同步客户端操作放入 Milvus 专用执行线程。
             async with sessions() as session:
@@ -159,6 +160,7 @@ async def rebuild_collection(
                 embedding_client=embedding_client,
                 milvus_client=milvus_client,
                 index_profile=profile,
+                hybrid=hybrid,
             )
         written += len(chunks)  # 批次成功后才推进统计与游标。
         after_chunk_id = chunks[-1].chunk_id  # ID 字符串排序游标，不是原文序号或数据库 OFFSET。
@@ -166,6 +168,7 @@ async def rebuild_collection(
 
 async def _preflight_collection(
     collection: str, profile: IndexProfile, client: MilvusClient | None,
+    *, hybrid: bool = False,
 ) -> None:
     """只读预检目标是否与 profile 兼容；不创建、不 load collection，不写 PG。
 
@@ -175,7 +178,10 @@ async def _preflight_collection(
     def check() -> None:
         """将同步 Milvus 客户端访问封装成无参数任务，在专用线程执行。"""
 
-        milvus.validate_collection_for_profile(client or milvus.get_client(), collection, profile)
+        database = client or milvus.get_client()
+        existing = milvus.validate_collection_for_profile(database, collection, profile)
+        if existing is not None and existing != hybrid:
+            raise ValueError("existing collection uses another search materialization")
 
     await milvus.acall(check)
 
@@ -198,6 +204,7 @@ async def _embed_and_upsert(
     embedding_client: EmbeddingClient | None,
     milvus_client: MilvusClient | None,
     index_profile: IndexProfile,
+    hybrid: bool = False,
 ) -> None:
     """对一批 Child 正文生成向量，补齐搜索载荷，再 ensure/upsert/flush。
 
@@ -205,7 +212,9 @@ async def _embed_and_upsert(
     """
 
     embedder = embedding_client or get_embedding_client()  # 复用默认上游连接，或使用注入客户端。
-    vectors = await embedder.embed_texts([row.content for row in chunks])  # 仅嵌入正文，不拼接标题或 Parent。
+    vectors = await embedder.embed_texts([
+        f"{row.section_path}\n{row.content}" if hybrid else row.content for row in chunks
+    ])
     rows = [
         {
             "chunk_id": row.chunk_id,
@@ -228,7 +237,7 @@ async def _embed_and_upsert(
         """在同一同步执行任务中检查/创建目标、按稳定 ID upsert，再等待 flush。"""
 
         client = milvus_client or milvus.get_client()
-        milvus.ensure_collection(client, collection, index_profile=index_profile)  # 写前再次校验 owner 和 schema。
+        milvus.ensure_collection(client, collection, index_profile=index_profile, hybrid=hybrid)
         milvus.upsert_chunks(client, rows, collection)  # 同一 Chunk ID 重试覆盖，不生成另一个随机主键。
         milvus.flush(client, collection)  # 等此步骤成功后，上层才允许把 PG 标为 READY。
 

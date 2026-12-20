@@ -31,9 +31,17 @@ def test_one_decision_binds_each_entry_tools_own_schema():
     assert len(sent["tools"]) == 2
     schemas = {d["function"]["name"]: d["function"]["parameters"] for d in sent["tools"]}
     for name, field in (("get_investigation_progress", "investigation_id"), ("start_investigation", "model_id")):
-        assert set(schemas[name]["properties"]) == {field}
+        expected = {field} if name == "get_investigation_progress" else {field, "source_turn_number"}
+        assert set(schemas[name]["properties"]) == expected
         assert schemas[name]["required"] == [field]
         assert schemas[name]["additionalProperties"] is False
+
+
+def test_start_without_a_source_keeps_its_saved_argument_shape():
+    assert StartInvestigationArguments(model_id="M").model_dump(mode="json") == {"model_id": "M"}
+    assert StartInvestigationArguments(model_id="M", source_turn_number=2).model_dump(mode="json") == {
+        "model_id": "M", "source_turn_number": 2,
+    }
 
 
 def test_native_tool_request_reaches_real_sdk_without_strict_autoparsing():

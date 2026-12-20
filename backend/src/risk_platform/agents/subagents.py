@@ -5,7 +5,7 @@ from types import MappingProxyType
 from typing import Annotated
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 
 Name = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$", max_length=128)]
@@ -20,6 +20,7 @@ class AgentDefinition(BaseModel):
     description: Text
     tools: tuple[Text, ...] = Field(min_length=1)
     model: Text
+    # 旧正式计划中已冻结的字段，仅用于历史反序列化，不再驱动加载。
     skills: tuple[Name, ...] = ()
     max_model_calls: int = Field(gt=0, le=100, strict=True)
     max_tool_calls: int = Field(gt=0, le=200, strict=True)
@@ -34,10 +35,10 @@ class AgentDefinition(BaseModel):
         return self
 
 
-def load_definitions(root: Path, *, tool_names, skill_names, model_names):
+def load_definitions(root: Path, *, tool_names, model_names):
     """只读取可信部署目录；依赖错误使启动失败，不猜测名称或回退模型。"""
     root = root.resolve(strict=True)
-    tool_names, skill_names, model_names = map(frozenset, (tool_names, skill_names, model_names))
+    tool_names, model_names = map(frozenset, (tool_names, model_names))
     definitions = {}
     for path in sorted(root.glob("*.md")):
         if not path.resolve(strict=True).is_relative_to(root):
@@ -61,6 +62,8 @@ def load_definitions(root: Path, *, tool_names, skill_names, model_names):
             keys = [key.value for key, _ in node.value]
             if len(set(keys)) != len(keys) or "system_prompt" in keys:
                 raise ValueError("包含重复字段或重复的正文声明")
+            if "skills" in keys:
+                raise ValueError("子 Agent 不得固定绑定 Skill，由调查规划按任务分配 skill_refs")
             metadata = loader.construct_document(node)
             definition = AgentDefinition(**metadata, system_prompt="\n".join(lines[end + 1:]))
         except (yaml.YAMLError, ValueError) as error:
@@ -71,8 +74,6 @@ def load_definitions(root: Path, *, tool_names, skill_names, model_names):
             raise ValueError(f"子 Agent 名称重复：{definition.name}")
         if set(definition.tools) - tool_names:
             raise ValueError(f"{definition.name} 引用了未注册工具")
-        if set(definition.skills) - skill_names:
-            raise ValueError(f"{definition.name} 引用了不存在的 Skill")
         if definition.model != "inherit" and definition.model not in model_names:
             raise ValueError(f"{definition.name} 指定的模型未配置")
         definitions[definition.name] = definition
@@ -81,7 +82,37 @@ def load_definitions(root: Path, *, tool_names, skill_names, model_names):
     return MappingProxyType(definitions)
 
 
-async def execute_task(task, planning_input, *, goal, agent, call, sessions, budget=None):
+def tool_step_id(turn, position, batch_size):
+    # Existing single-call runs retain their operation identity.
+    return f"tool-{turn}" if batch_size == 1 else f"tool-{turn}-{position}"
+
+
+async def run_parallel_reads(batch, run_tool, *, guard):
+    """Stop admitting calls on fatal errors and drain calls already in flight."""
+    import asyncio
+    slots = asyncio.Semaphore(2)
+    failures = []
+
+    async def run(position, pair):
+        async with slots:
+            if failures:
+                return None
+            try:
+                await guard.before_step()
+                if not failures:
+                    return await run_tool(position, *pair)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as error:
+                failures.append(error)
+
+    results = await asyncio.gather(*(run(i, pair) for i, pair in enumerate(batch)))
+    if failures:
+        raise failures[0]
+    return results
+
+
+async def execute_task(task, planning_input, *, goal, agent, call, sessions, budget=None, task_arguments=None):
     """一个正式任务的顺序工具循环；重放逐步读取账本，不重新选择执行者。"""
     import asyncio
     import hashlib
@@ -100,6 +131,8 @@ async def execute_task(task, planning_input, *, goal, agent, call, sessions, bud
     from risk_platform.workflow.contracts import CapabilityType
 
     definition, runtime = task.agent_definition, call.runtime
+    if task.agent_arguments is not None and task_arguments is None:
+        raise ValueError("带专属参数的任务必须通过已注册工具执行")
     model_name = agent.model if definition.model == "inherit" else definition.model
     check_runtime(runtime, InvestigationAction.CONTINUE, planning_input)
     permitted = {}
@@ -119,109 +152,102 @@ async def execute_task(task, planning_input, *, goal, agent, call, sessions, bud
         + "\nfindings 的 sources 只填写工具结果项上的 source_id，例如 [\"S1\"]。"
         + "口径说明可引用口径条目，陈述查询数值时须使用实际查询结果。"
         + "\n完成后只返回如下 JSON：" + json.dumps(AgentAnswerDraft.model_json_schema(), ensure_ascii=False))
-    from risk_platform.workflow.subagent_context import (mark, project_context, number_sources, source_references,
-        compression_prefix, summary_message, summarize_context, apply_context)
+    from risk_platform.workflow.subagent_context import project_context, number_sources, source_references
     from risk_platform.agents.skills import read_execution_result, ExecutionReadRequest
-    history, historical, historical_messages, shown = [], [], [], {}
-    context = None
+    history, historical, historical_messages = [], [], []
     if task.resume_from:
         from risk_platform.workflow.subagent_history import load_authorized_history
-        history, historical, inherited_model = await load_authorized_history(sessions, task, runtime=runtime)
+        history, inherited, inherited_model = await load_authorized_history(sessions, task, runtime=runtime, execution=call.execution)
+        historical = list({r.execution_id: r for r in [*historical, *inherited]}.values())
         model_name = inherited_model
-        from risk_platform.workflow.subagent_history import history_messages, latest_context
+        from risk_platform.workflow.subagent_history import history_messages
         async with sessions() as session:
-            context = await latest_context(session, history)
-            historical_messages, shown = await history_messages(session, history, context=context)
+            historical_messages = await history_messages(session, history)
+    task_input = planning_input.model_dump(mode="json")
+    if task_arguments is not None:
+        if task_arguments.model_dump(mode="json") != task.agent_arguments:
+            raise ValueError("执行参数与正式接受的任务不一致")
+        from risk_platform.workflow.access import authorize_run, _check_registered_result
+        from risk_platform.workflow.persistence import repository as ledger
+        async with sessions() as session:
+            await authorize_run(session, runtime)
+            await call.execution.guard.check_lock()
+            references = await ledger.referenced_execution_results(session, task,
+                investigation_id=runtime.investigation.investigation_id)
+            for result in references.values():
+                _check_registered_result(result, runtime)
+        input_protocol = hashlib.sha256(json.dumps({"arguments": task.agent_arguments,
+            "source": task_input}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+        async def prepare_input():
+            return dict(kind="input", investigation_context=task_input,
+                parameters=task_arguments.model_dump(mode="json", exclude={
+                    "objective", "expected_result", "resume_agent_id", "skill_refs"}),
+                tokens=0, elapsed=0)
+
+        prepared = await phase_execution.context_phase(prepare_input, sessions=sessions, call=call,
+            task=task, step_id="input", model_name=model_name, prompt_digest=input_protocol,
+            execution_refs=tuple(references))
+        task_input = prepared["investigation_context"] | {"task_parameters": prepared["parameters"]}
+        historical = list({r.execution_id: r for r in [*historical, *references.values()]}.values())
     # 相同文件版本只提供一份正文；历史任务保留其方法引用。
     materials = {}
     for previous in [entry[0] for entry in history] + [task]:
         for material in previous.agent_materials:
             materials[(material["name"], material["resource"], material["digest"])] = material
-    messages = [SystemMessage(content=instructions), HumanMessage(content=json.dumps({
+    instructions += ("\n只完成当前任务，综合各工具证据，保留冲突和缺口。历史任务结论不能替代原始证据。"
+        "正文或结果项被省略不代表零命中。用 read_execution_result 按 execution_id 和 start_item 补读，"
+        "仅引用本次可见的 source_id，缺少必要依据时返回 PARTIAL。")
+    system = SystemMessage(content=instructions)
+    assignment = HumanMessage(content=json.dumps({
         "goal": goal, "task": task.objective, "expected_result": task.expected_result,
-        "investigation_context": planning_input.model_dump(mode="json"),
+        "investigation_context": task_input,
         "method_refs": [{key: material[key] for key in ("name", "resource", "digest")}
                         for material in task.agent_materials],
         "methods_not_evidence": list(materials.values()), "tool_limits": limits,
-    }, ensure_ascii=False))]
-    fixed = messages
-    dialogue = historical_messages
+    }, ensure_ascii=False))
+    # 历史任务在当前委派之前。本任务的调用与回复依序追加，不覆盖完整的工作记录。
+    dialogue = [system, *historical_messages, assignment]
     tools = [*tools, read_execution_result]
-    instructions += "\n旧结果正文使用 read_execution_result 按 execution_id 和 start_item 补读，摘要不是证据正文。"
-    fixed[0] = SystemMessage(content=instructions)
-    messages = [fixed[0], *dialogue, fixed[1]]
     definitions = [convert_to_openai_tool(t) for t in tools]
-    protocol = hashlib.sha256(json.dumps({"definition": definition.model_dump(mode="json"),
+    protocol = hashlib.sha256(json.dumps({"context_version": 2, "instructions": instructions, "definition": definition.model_dump(mode="json"),
         "methods": list(materials.values()), "tools": definitions, "agent_id": task.agent_id,
         "resume_from": task.resume_from}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if task_arguments is not None:
+        protocol = hashlib.sha256((protocol + input_protocol).encode()).hexdigest()
     results, calls, tokens, elapsed, model_calls = [], 0, 0, 0.0, 0
     answer = None
     from risk_platform.workflow.persistence.contracts import SubagentBudget
     budget = budget or SubagentBudget()
     output_limit = min(2048, definition.max_tokens)
     request_input_limit = min(budget.input_limit, budget.context_window - output_limit - 1024)
-    summary_input_limit = min(24000, budget.context_window - output_limit - 1024)
     usage_scope = dict(agent_id=task.agent_id, plan_id=call.execution.identity.plan_id, task_id=task.task_id)
-    compactions = 0
-    correcting_reference = False
+    correcting_answer = False
     aliases = {}
     for index in range(definition.max_model_calls):
         # 恢复时同一序号读取原模型响应；输入不能因为重放而改变。
         step = f"model-{index}"
         remaining = definition.max_tokens - tokens
         input_limit = min(request_input_limit, remaining - output_limit)
-        if input_limit <= request_tokens(fixed, definitions):
+        if input_limit <= request_tokens([system, assignment], definitions):
             reason = "INPUT_OR_TOKEN_BUDGET_EXHAUSTED"
             break
         number_sources(dialogue, aliases)
-        dialogue = project_context(dialogue, definitions, input_limit-request_tokens(fixed))
-        messages = [fixed[0], *dialogue, fixed[1]]
-        async def compact(prefix, tail, boundary, *, spent_seconds):
-            return await summarize_context(agent.tool_model.bind(model=model_name), prefix, tail, boundary,
-                model_name=model_name, remaining_tokens=definition.max_tokens-tokens, output_tokens=output_limit,
-                timeout_seconds=min(runtime.timeout_seconds, definition.timeout_seconds-elapsed-spent_seconds),
-                usage_scope=usage_scope, input_limit=summary_input_limit)
-        context_failure = None
-        while request_tokens(messages, definitions) > min(input_limit, budget.compact_at or input_limit) and compactions < 2:
-            try:
-                prefix, tail, boundary = compression_prefix(dialogue,
-                    max_tokens=min(summary_input_limit, definition.max_tokens-tokens-output_limit))
-            except ContextBudgetExceeded:
-                break
-            try:
-                context = await phase_execution.context_phase(lambda: compact(prefix, tail, boundary, spent_seconds=0), sessions=sessions, call=call,
-                    task=task, step_id=f"compact-{index}-{compactions}", model_name=model_name, prompt_digest=protocol,
-                    execution_refs=[r.execution_id for r in historical+results])
-            except ContextBudgetExceeded:
-                context_failure = "COMPACTION_BUDGET_EXHAUSTED"
-                break
-            except (TimeoutError, APITimeoutError):
-                context_failure = "AGENT_REQUEST_TIMEOUT"
-                break
-            tokens += context["tokens"]
-            elapsed += context["elapsed"]
-            compactions += 1
-            if context["kind"] == "failed":
-                context_failure = context["reason"]
-                break
-            dialogue = apply_context(dialogue, context)
-            messages = [fixed[0], *dialogue, fixed[1]]
-            input_limit = min(request_input_limit, definition.max_tokens-tokens-output_limit)
-        shown = source_references(dialogue)
+        projection_limit = min(input_limit, budget.compact_at or input_limit)
+        messages = project_context(dialogue, definitions, projection_limit)
+        shown = source_references(messages)
         input_tokens = request_tokens(messages, definitions)
         if input_tokens > input_limit:
-            reason = context_failure or "INPUT_OR_TOKEN_BUDGET_EXHAUSTED"
+            reason = "INPUT_OR_TOKEN_BUDGET_EXHAUSTED"
             break
         if elapsed >= definition.timeout_seconds:
             reason = "TIME_BUDGET_EXHAUSTED"
             break
 
         async def ask():
-            # 调用方统一切换上下文及记账；这里只生成并可靠关联模型响应。
-            model = agent.tool_model.bind_tools(tools, tool_choice="none" if correcting_reference else "auto", parallel_tool_calls=False,
+            model = agent.tool_model.bind_tools(tools, tool_choice="none" if correcting_answer else "auto", parallel_tool_calls=not correcting_answer,
                 extra_body={"thinking": {"type": "disabled"}}).bind(model=model_name)
             request_start = time.monotonic()
-            request_elapsed = 0
             from openai import BadRequestError
             try:
                 async with asyncio.timeout(min(runtime.timeout_seconds, definition.timeout_seconds-elapsed)):
@@ -229,54 +255,14 @@ async def execute_task(task, planning_input, *, goal, agent, call, sessions, bud
                         response = await model.ainvoke(messages, max_tokens=output_limit)
                         record_langchain_usage(response)
             except BadRequestError as error:
-                request_elapsed += time.monotonic()-request_start
                 if error.code != "context_length_exceeded":
                     raise
-                if compactions >= 2:
-                    raise ContextBudgetExceeded("压缩次数耗尽，模型输入仍超限") from error
-                prefix, tail, boundary = compression_prefix(dialogue,
-                    max_tokens=min(summary_input_limit, definition.max_tokens-tokens-output_limit))
-                recovered = await phase_execution.context_phase(lambda: compact(prefix, tail, boundary, spent_seconds=request_elapsed),
-                    sessions=sessions, call=call, task=task, step_id=f"overflow-{index}",
-                    model_name=model_name, prompt_digest=protocol,
-                    execution_refs=[r.execution_id for r in historical+results])
-                if recovered["kind"] != "compact":
-                    raise ContextBudgetExceeded("输入超限补救未生成有效摘要") from error
-                candidate = [fixed[0], *apply_context(dialogue, recovered), fixed[1]]
-                if request_tokens(candidate, definitions) > min(request_input_limit,
-                        definition.max_tokens-tokens-recovered["tokens"]-output_limit):
-                    raise ContextBudgetExceeded("补救后的必要输入仍超过预算") from error
-                # 历史摘要消耗仍占额度，但不能从本次实际请求耗时中扣除。
-                remaining_seconds = definition.timeout_seconds-elapsed-recovered["elapsed"]-request_elapsed
-                if remaining_seconds <= 0:
-                    raise ContextBudgetExceeded("摘要与模型请求已耗尽任务时间预算") from error
-                try:
-                    request_start = time.monotonic()
-                    async with asyncio.timeout(min(runtime.timeout_seconds,
-                            remaining_seconds)):
-                        with observation("subagent-model", model=model_name, request=True, metadata=usage_scope):
-                            response = await model.ainvoke(candidate, max_tokens=output_limit)
-                            record_langchain_usage(response)
-                except BadRequestError as repeated:
-                    if repeated.code != "context_length_exceeded":
-                        raise
-                    raise ContextBudgetExceeded("一次补救后模型仍拒绝输入") from repeated
-                # 只保存正式产物的定位，不把摘要及用量再复制一份到响应中。
-                response.response_metadata["agent_context_step"] = f"overflow-{index}"
-            response.response_metadata["agent_elapsed_seconds"] = request_elapsed + time.monotonic()-request_start
+                raise ContextBudgetExceeded("模型拒绝超限调查输入") from error
+            response.response_metadata["agent_elapsed_seconds"] = time.monotonic()-request_start
             return response
 
-        response, recovered, failure = await phase_execution.model_phase(ask, sessions=sessions, call=call,
-            task=task, step_id=step, model_name=model_name, prompt_digest=protocol, limits=limits,
-            context_step_id=f"overflow-{index}")
-        if recovered is not None:
-            tokens += recovered["tokens"]
-            elapsed += recovered["elapsed"]
-            compactions += 1
-            if recovered["kind"] == "compact":
-                dialogue = apply_context(dialogue, recovered)
-                shown = source_references(dialogue)
-                input_tokens = request_tokens([fixed[0], *dialogue, fixed[1]], definitions)
+        response, failure = await phase_execution.model_phase(ask, sessions=sessions, call=call,
+            task=task, step_id=step, model_name=model_name, prompt_digest=protocol, limits=limits)
         if response is None:
             reason = failure
             break
@@ -284,10 +270,12 @@ async def execute_task(task, planning_input, *, goal, agent, call, sessions, bud
         usage = response.usage_metadata
         tokens += usage["total_tokens"] if usage else input_tokens + estimate_tokens(json.dumps(response.model_dump(mode="json"), ensure_ascii=False))
         elapsed += response.response_metadata["agent_elapsed_seconds"]
-        dialogue.append(mark(response, task.task_id, index))
-        if (response.invalid_tool_calls or len(response.tool_calls) > 1
-                or (correcting_reference and response.tool_calls)
-                or any(item["name"] not in {*permitted, "read_execution_result"} for item in response.tool_calls)
+        dialogue.append(response)
+        if (response.invalid_tool_calls
+                or any(not item["id"] for item in response.tool_calls)
+                or len({item["id"] for item in response.tool_calls}) != len(response.tool_calls)
+                or (len(response.tool_calls) == 1 and response.tool_calls[0]["name"] not in {*permitted, "read_execution_result"})
+                or (correcting_answer and response.tool_calls)
                 or (response.tool_calls and response.response_metadata.get("finish_reason") != "tool_calls")):
             # 已知无效响应不涉及工具副作用；保存失败结果，不冒充需要人工核实的中断。
             answer = AgentAnswer(status="FAILED", findings=(), unresolved_questions=("模型生成了无效或未授权的工具调用，未执行该调用",),
@@ -311,29 +299,35 @@ async def execute_task(task, planning_input, *, goal, agent, call, sessions, bud
                     action="STOP", stop_reason=answer.stop_reason)
                 failure_code = "UNSUPPORTED_RESULT_REFERENCE"
                 validate_observation_draft(draft, historical + results)
-            except ValueError:
-                if (failure_code in {"UNSEEN_RESULT_REFERENCE", "UNSUPPORTED_RESULT_REFERENCE"} and shown
-                        and not correcting_reference and index + 1 < definition.max_model_calls):
-                    # 原响应继续留在账本。纠正请求只使用当前可见证据，不再执行工具。
+            except ValueError as error:
+                correction = None
+                if failure_code in {"UNSEEN_RESULT_REFERENCE", "UNSUPPORTED_RESULT_REFERENCE"}:
+                    correction = "上次结论的引用未通过校验。"
+                elif failure_code == "INVALID_MODEL_RESULT" and isinstance(error, ValidationError):
+                    issues = sorted({item["type"] for item in error.errors(include_input=False, include_context=False)})
+                    correction = ("上次任务 JSON 未通过格式校验（" + "、".join(issues) + "）。"
+                        "按已给出的 Schema 重新提交，删除未声明字段，不增加新事实。")
+                if (correction and shown and not correcting_answer and index + 1 < definition.max_model_calls):
+                    # 原响应留在账本，修正仅使用当前证据，并共用一次机会和原预算。
                     dialogue.pop()
-                    dialogue.append(HumanMessage(content="上次结论的引用未通过校验。仅引用以下可见结果项，"
-                        "请使用这些短编号并直接返回修正后的任务 JSON。\n"
-                        + json.dumps(list(shown), ensure_ascii=False)))
-                    correcting_reference = True
+                    dialogue.append(HumanMessage(content=correction +
+                        "仅引用本次工具消息中可见的 source_id，直接返回修正后的任务 JSON。"))
+                    correcting_answer = True
                     answer = None
                     continue
                 # 响应已是不可变事实；将无效输出收敛为正式失败，恢复不反复解析同一错误。
                 answer = AgentAnswer(status="FAILED", findings=(), unresolved_questions=("模型未返回有效且有依据的任务结果",),
                     stop_reason=failure_code)
             break
-        if calls >= definition.max_tool_calls:
+        over_budget = calls + len(response.tool_calls) > definition.max_tool_calls
+        if over_budget and len(response.tool_calls) == 1:
             reason = "TOOL_BUDGET_EXHAUSTED"
             break
         if elapsed >= definition.timeout_seconds or tokens >= definition.max_tokens:
             reason = "TIME_OR_TOKEN_BUDGET_EXHAUSTED"
             break
         selected = response.tool_calls[0]
-        if selected["name"] == "read_execution_result":
+        if len(response.tool_calls) == 1 and selected["name"] == "read_execution_result":
             from risk_platform.workflow import access
             from risk_platform.workflow.observation import result_page, ResultRangeError
             try:
@@ -347,26 +341,31 @@ async def execute_task(task, planning_input, *, goal, agent, call, sessions, bud
                 start = time.monotonic()
                 check = tool_definition(result.tool_name).authorize_reuse
                 if check is not None:
-                    async with asyncio.timeout(min(runtime.timeout_seconds, definition.timeout_seconds-elapsed)):
-                        await check(runtime)
+                    from risk_platform.workflow.tool_slots import reauthorize_tool_results
+                    async with asyncio.timeout(definition.timeout_seconds-elapsed):
+                        await reauthorize_tool_results((check,), runtime=runtime, execution=call.execution,
+                            sessions=sessions, agent_id=task.agent_id)
                 async with sessions() as session:
                     await access.authorize_run(session, runtime)
                     access._check_registered_result(result, runtime)
                 input_limit = min(request_input_limit, definition.max_tokens-tokens-output_limit)
-                available = input_limit-request_tokens([fixed[0], *dialogue, fixed[1]], definitions)
+                # 补读会成为最新批次。先按单页上限取数，再和可精简的历史一起计量。
+                available = min(5000, input_limit)
                 if available <= 0:
                     raise ContextBudgetExceeded("补读没有剩余输入空间")
                 try:
-                    body = result_page(result, start_item=read_request.start_item, max_tokens=min(5000, available))
+                    body = result_page(result, start_item=read_request.start_item, max_tokens=available)
                 except ResultRangeError:
                     return dict(kind="failed", reason="INVALID_HISTORY_READ", tokens=0,
                         elapsed=time.monotonic()-start)
                 # 页面只投影一次，再按最终 ToolMessage 的成本缩小完整结果项。
                 while True:
-                    message = mark(ToolMessage(tool_call_id=selected["id"],
-                        content=json.dumps(body, ensure_ascii=False)), task.task_id, index)
-                    if (request_tokens([fixed[0], *dialogue, message, fixed[1]], definitions) <= input_limit
-                            and request_tokens([message]) <= 5000):
+                    message = ToolMessage(tool_call_id=selected["id"],
+                        content=json.dumps(body, ensure_ascii=False))
+                    candidate = [*dialogue, message]
+                    number_sources(candidate, aliases.copy())
+                    view = project_context(candidate, definitions, min(input_limit, budget.compact_at or input_limit))
+                    if request_tokens(view, definitions) <= input_limit and request_tokens([view[-1]]) <= 5000:
                         break
                     if len(body["items"]) <= 1:
                         raise ContextBudgetExceeded("单个完整补读项或元数据超过剩余输入空间")
@@ -386,51 +385,99 @@ async def execute_task(task, planning_input, *, goal, agent, call, sessions, bud
                 answer = AgentAnswer(status="FAILED", findings=(), unresolved_questions=("补读范围不存在",),
                     stop_reason=read_value["reason"])
                 break
-            dialogue.append(mark(ToolMessage(tool_call_id=selected["id"],
-                content=json.dumps(read_value["body"], ensure_ascii=False)), task.task_id, index))
+            dialogue.append(ToolMessage(tool_call_id=selected["id"],
+                content=json.dumps(read_value["body"], ensure_ascii=False)))
             continue
-        registered = permitted[selected["name"]]
-        try:
-            candidate = validate_tool_call(ToolCall(selected["name"], selected["args"]), registered.capability, runtime)
-        except ValueError:
-            answer = AgentAnswer(status="FAILED", findings=(), unresolved_questions=("模型生成的工具参数不合法，未执行该调用",),
-                stop_reason="INVALID_TOOL_ARGUMENTS")
-            break
-        async def execute(*, action_id=None, approved_material=None):
-            from datetime import datetime, timezone
-            from uuid import uuid4
-            from risk_platform.execution.contracts import TaskExecutionResult, ExecutionError
-            started = datetime.now(timezone.utc)
+        batch = []
+        from risk_platform.execution.tools import validate_task_tool_access
+        rejection = "Batch exceeds the remaining tool call budget." if over_budget else None
+        for item in (() if over_budget else response.tool_calls):
+            registered = permitted.get(item["name"])
+            if registered is None or (len(response.tool_calls) > 1 and not registered.parallel_read):
+                rejection = "Use only allowed parallel read tools in a batch. Send other tools individually."
+                break
             try:
-                async with asyncio.timeout(min(runtime.timeout_seconds, definition.timeout_seconds-elapsed)):
-                    result = await registered.tool.ainvoke(candidate.arguments.model_dump(mode="json"),
-                        config={"configurable": {"runtime": runtime, "task": task,
-                            "action_id": action_id, "approved_material": approved_material, "execution_results": tuple(historical + results)}})
-            except (TimeoutError, APITimeoutError):
-                # 直接执行的只读工具可确认没有写入；受控写操作必须交给动作核实流程。
-                if registered.approval is not None:
-                    raise
-                return TaskExecutionResult(execution_id="exec-"+uuid4().hex, task_id=task.task_id,
-                    capability=registered.capability, tool_name=candidate.tool_name, result_version=registered.result_version,
-                    status="FAILED", started_at=started, completed_at=datetime.now(timezone.utc),
-                    error=ExecutionError(category="DEPENDENCY", code="TOOL_REQUEST_TIMEOUT",
-                        message="只读工具请求超时，未取得完整结果", retryable=False))
-            if result.task_id != task.task_id or result.tool_name != candidate.tool_name:
-                raise ValueError("工具结果不属于当前任务及调用")
-            return result
+                candidate = validate_tool_call(ToolCall(item["name"], item["args"]), registered.capability, runtime)
+            except ValueError:
+                rejection = f"Invalid arguments for {item['name']}. Check its input schema."
+                break
+            try:
+                validate_task_tool_access(registered, task, runtime, candidate.arguments)
+            except ValueError:
+                rejection = f"{item['name']} requested a resource outside the accepted task scope."
+                break
+            batch.append((registered, candidate))
+        if rejection is not None:
+            if len(response.tool_calls) == 1:
+                answer = AgentAnswer(status="FAILED", findings=(), unresolved_questions=(rejection,),
+                    stop_reason="INVALID_TOOL_ARGUMENTS")
+                break
 
-        result = await phase_execution.tool_phase(execute, sessions=sessions, call=call,
-            task_id=task.task_id, step_id=f"tool-{index}", tool_name=candidate.tool_name,
-            capability=CapabilityType(registered.capability), candidate=candidate.arguments)
-        results.append(result)
-        calls += 1
-        elapsed += max(0, (result.completed_at-result.started_at).total_seconds())
-        if result.error is not None and result.error.code == "TOOL_REQUEST_TIMEOUT":
+            async def reject():
+                return dict(kind="rejected_batch", reason=rejection, tokens=0, elapsed=0)
+            rejected = await phase_execution.context_phase(reject, sessions=sessions, call=call, task=task,
+                step_id=f"read-{index}", model_name=model_name, prompt_digest=protocol)
+            if not over_budget:
+                calls += len(response.tool_calls)
+            dialogue.extend(ToolMessage(tool_call_id=item["id"], status="error",
+                content=json.dumps({"error": rejected["reason"], "executed": False}))
+                for item in response.tool_calls)
+            continue
+
+        from risk_platform.workflow.tool_slots import ToolQueueTimeout
+        batch_started = time.monotonic()
+
+        async def run_tool(position, registered, candidate):
+            async def execute(*, action_id=None, approved_material=None):
+                from datetime import datetime, timezone
+                from uuid import uuid4
+                from risk_platform.execution.contracts import TaskExecutionResult, ExecutionError
+                started = datetime.now(timezone.utc)
+                try:
+                    async with asyncio.timeout(min(runtime.timeout_seconds, definition.timeout_seconds-elapsed-(time.monotonic()-batch_started))):
+                        result = await registered.tool.ainvoke(candidate.arguments.model_dump(mode="json"),
+                            config={"configurable": {"runtime": runtime, "task": task,
+                                "action_id": action_id, "approved_material": approved_material, "execution_results": tuple(historical + results)}})
+                except (TimeoutError, APITimeoutError):
+                    # 直接执行的只读工具可确认没有写入；受控写操作必须交给动作核实流程。
+                    if registered.approval is not None:
+                        raise
+                    return TaskExecutionResult(execution_id="exec-"+uuid4().hex, task_id=task.task_id,
+                        capability=registered.capability, tool_name=candidate.tool_name, result_version=registered.result_version,
+                        status="FAILED", started_at=started, completed_at=datetime.now(timezone.utc),
+                        error=ExecutionError(category="DEPENDENCY", code="TOOL_REQUEST_TIMEOUT",
+                            message="只读工具请求超时，未取得完整结果", retryable=False))
+                if result.task_id != task.task_id or result.tool_name != candidate.tool_name:
+                    raise ValueError("工具结果不属于当前任务及调用")
+                return result
+
+            try:
+                return await phase_execution.tool_phase(execute, sessions=sessions, call=call,
+                    task_id=task.task_id, step_id=tool_step_id(index, position, len(batch)), tool_name=candidate.tool_name,
+                    capability=CapabilityType(registered.capability), candidate=candidate.arguments,
+                    agent_id=task.agent_id, queue_timeout=definition.timeout_seconds-elapsed-(time.monotonic()-batch_started))
+            except ToolQueueTimeout:
+                return None
+
+        if len(batch) == 1:
+            batch_results = [await run_tool(0, *batch[0])]
+        else:
+            batch_results = await run_parallel_reads(batch, run_tool, guard=call.execution.guard)
+        completed = [result for result in batch_results if result is not None]
+        results.extend(completed)
+        calls += len(completed)
+        elapsed += max(time.monotonic()-batch_started,
+            max((max(0, (r.completed_at-r.started_at).total_seconds()) for r in completed), default=0))
+        if len(completed) != len(batch):
+            reason = "TOOL_QUEUE_TIMEOUT"
+            break
+        for selected, result in zip(response.tool_calls, batch_results, strict=True):
+            content = project_tool_results([result], max_tokens=5000)[0]
+            dialogue.append(ToolMessage(tool_call_id=selected["id"],
+                content=json.dumps(content, ensure_ascii=False)))
+        if any(r.error is not None and r.error.code == "TOOL_REQUEST_TIMEOUT" for r in batch_results):
             reason = "TOOL_REQUEST_TIMEOUT"
             break
-        # 完整工具结果保存在账本；模型只看到预算内的完整结果项及省略说明。
-        content = project_tool_results([result], max_tokens=5000)[0]
-        dialogue.append(mark(ToolMessage(tool_call_id=selected["id"], content=json.dumps(content, ensure_ascii=False)), task.task_id, index))
     else:
         reason = "MODEL_BUDGET_EXHAUSTED"
     if answer is None:

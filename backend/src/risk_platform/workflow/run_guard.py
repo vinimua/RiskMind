@@ -1,5 +1,6 @@
 """运行独占权与代次护栏；只管理 claim、锁和 generation，不决定图的节点顺序。"""
 
+from risk_platform.workflow.tool_slots import ToolSlots
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -79,6 +80,7 @@ class RunExecutionContext:
     max_duration_seconds: float = 300.0
     task_concurrency: int = 2
     round_token_budget: int = 100000
+    tool_slots: "ToolSlots | None" = None
 # identity           本次运行身份，不包含阶段配置
 # policy             重试与历史结果选择规则
 # guard              运行权检查

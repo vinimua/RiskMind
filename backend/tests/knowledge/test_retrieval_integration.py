@@ -13,6 +13,7 @@ from risk_platform.knowledge.contracts import KnowledgeFilters, KnowledgeSearchR
 from risk_platform.knowledge.indexing.profiles import IndexProfile
 from risk_platform.knowledge.ingestion import rebuild_collection
 from risk_platform.knowledge.retrieval import retrieve_dense_children
+from risk_platform.knowledge.retrieval import ChildRetrievalIntegrityError, sparse_query
 from risk_platform.knowledge.serving import validate_serving_collection
 from .test_profile_migration import migration_config
 from .test_profile_persistence import document, stage
@@ -29,6 +30,79 @@ pytestmark = pytest.mark.skipif(
 class FixedEmbedding(QueryEmbedding):
     async def embed_texts(self, texts):
         return [self.vector for _ in texts]
+
+
+def test_sparse_query_retains_unscoped_entities_and_embedded_identifiers():
+    filters = KnowledgeFilters(document_id="REPORT-1", model_id="credit_v3", document_version="r2")
+    assert sparse_query("credit_v3 v2.0 REPORT-1 的观察窗口？", filters, "报告 v2.0") == "的观察窗口？"
+    assert sparse_query("REPORT-1 与 REPORT-10 的 sim_credit_v3 版本 v3.0", filters) == (
+        "与 REPORT-10 的 sim_credit_v3 版本 v3.0"
+    )
+    assert sparse_query("REPORT-1", filters) == "REPORT-1"
+
+
+async def exercise_hybrid(url):
+    engine = create_async_engine(url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    client = await milvus.acall(MilvusClient, uri=os.environ["MILVUS_URI"])
+    names = [f"riskmind_switch_{uuid4().hex}" for _ in range(2)]
+    profile = IndexProfile.BASELINE
+    issued = []
+
+    class RecordingEmbedding(FixedEmbedding):
+        async def embed_texts(self, texts):
+            issued.extend(texts)
+            return await super().embed_texts(texts)
+
+    options = dict(index_profile=profile, session_factory=sessions, embedding_client=RecordingEmbedding(), milvus_client=client)
+
+    async def plan(query, catalog):
+        assert [doc["document_id"] for doc in catalog] == ["REPORT-1", "REPORT-2"]
+        return {"routes": [{"source": 1, "query": "REPORT-1 观察窗口"},
+                           {"source": 2, "query": "REPORT-2 实际核对措施"}]}
+
+    async def rerank(query, texts):
+        assert all(("REPORT-1" if "窗口" in query else "REPORT-2") in doc for doc in texts)
+        return list(range(len(texts)))
+
+    request = KnowledgeSearchRequest(query="对照观察窗口和实际核对措施", top_k=2, filters={"model_id": "credit_v3"})
+    try:
+        await stage(sessions, document("观察窗口为 35 天。"), profile)
+        await stage(sessions, document("历史演练按业务日期重新归档。").model_copy(update={"document_id": "REPORT-2"}), profile)
+        await stage(sessions, document("别的模型的私有报告。").model_copy(update={"document_id": "PRIVATE", "model_id": "private"}), profile)
+        builds = []
+        for name, hybrid in zip(names, (False, True), strict=True):
+            issued.clear()
+            await rebuild_collection(collection=name, hybrid=hybrid, **options)
+            assert any(text.startswith("Analysis\n") for text in issued) is hybrid
+            builds.append(await validate_serving_collection(collection=name, index_profile=profile,
+                                                            session_factory=sessions, milvus_client=client))
+        await activate(sessions, client, builds[0], key="old")
+        await activate(sessions, client, builds[1], key="hybrid", expected=1)
+        result = await retrieve_dense_children(request, **options, plan_search=plan, live_rerank=rerank)
+        assert result.snapshot.collection == names[1] and result.snapshot.route_version == 2
+        assert [row.hit.source.document_id for row in result.hits] == ["REPORT-1", "REPORT-2"]
+
+        async def outside_catalog(*_):
+            return {"routes": [{"source": 3, "query": "私有报告"}]}
+
+        with pytest.raises(ChildRetrievalIntegrityError, match="invalid or duplicate sources"):
+            await retrieve_dense_children(request, **options, plan_search=outside_catalog, live_rerank=rerank)
+        await activate(sessions, client, builds[0], key="rollback", expected=2)
+
+        async def must_not_call(*_):
+            pytest.fail("the rolled-back dense route should not use the model")
+
+        rolled_back = await retrieve_dense_children(request, **options, plan_search=must_not_call, live_rerank=must_not_call)
+        assert rolled_back.snapshot.collection == names[0] and rolled_back.snapshot.route_version == 3
+    finally:
+        def cleanup():
+            for name in names:
+                if client.has_collection(name):
+                    client.drop_collection(name)
+            client.close()
+        await milvus.acall(cleanup)
+        await engine.dispose()
 
 
 async def exercise(url):
@@ -57,6 +131,16 @@ async def exercise(url):
             assert result.hits[0].hit.content == "Authoritative child text."
             assert result.hits[0].hit.source.document_version == "v1"
             assert result.hits[0].score == pytest.approx(1.0, abs=1e-5)
+            trace = {}
+            fused = await retrieve_dense_children(KnowledgeSearchRequest(
+                query="Authoritative child", top_k=1, filters=KnowledgeFilters(document_version="v1")),
+                index_profile=profile, session_factory=sessions, embedding_client=FixedEmbedding(),
+                milvus_client=client, hybrid_candidate_k=5, benchmark_trace=trace)
+            assert fused.snapshot == result.snapshot
+            assert fused.hits[0].hit == result.hits[0].hit
+            assert trace["fusion"] == fused.hits and "probe_errors" not in trace
+            for ranking in ("dense", "bm25"):
+                assert [hit["chunk_id"] for hit in trace[ranking]] == [fused.hits[0].hit.source.chunk_id]
             empty = await retrieve_dense_children(KnowledgeSearchRequest(
                 query="query", top_k=3, filters=KnowledgeFilters(document_id="missing-document")),
                 index_profile=profile, session_factory=sessions, embedding_client=FixedEmbedding(), milvus_client=client)
@@ -71,7 +155,8 @@ async def exercise(url):
         await engine.dispose()
 
 
-def test_real_dense_retrieval_uses_each_profile_route_and_pg_source(monkeypatch):
+@pytest.mark.parametrize("scenario", [exercise, exercise_hybrid], ids=["dense", "hybrid-cutover-rollback"])
+def test_real_retrieval_uses_verified_route(monkeypatch, scenario):
     schema = f"test_retrieval_{uuid4().hex}"
     root = create_engine(os.environ["RISK_DATABASE_URL"])
     url = make_url(os.environ["RISK_DATABASE_URL"]).update_query_dict({"options": f"-csearch_path={schema}"})
@@ -82,7 +167,7 @@ def test_real_dense_retrieval_uses_each_profile_route_and_pg_source(monkeypatch)
         command.upgrade(migration_config(), "head")
         if hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-        asyncio.run(exercise(url))
+        asyncio.run(scenario(url))
     finally:
         with root.begin() as connection:
             connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))

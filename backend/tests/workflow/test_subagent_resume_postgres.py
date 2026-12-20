@@ -132,7 +132,7 @@ def test_resume_rejects_invalid_source_or_context_without_new_tools(database, mo
                     task.agent_definition = task.agent_definition.model_copy(update={"system_prompt":"变更定义"})
                 async def accept(plan_id):
                     async with sessions.begin() as session:
-                        return await ledger.accept_plan(session, AcceptedPlan(investigation_id=target, round_id="R2",
+                        return await ledger.accept_plan(session, AcceptedPlan(schema_version=5, investigation_id=target, round_id="R2",
                             plan_id=plan_id, plan_version=1 if plan_id == "P2" else 2,
                             plan=InvestigationPlan(goal="继续", tasks=[task])))
                 if invalid == "fork":
@@ -270,4 +270,59 @@ def test_method_bodies_are_sent_once_across_resume(database, monkeypatch, change
             runtime, _ = await seed(sessions)
             await runner.ainvoke(context=InvestigationInvocation(runtime=runtime))
             assert agent.rounds == 2
+    asyncio.run(scenario())
+
+
+def test_resume_rebuilds_parallel_batch_and_cites_both_sources(database, monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    agent = ContinuingPlanner()
+    agent.definitions = {name: definition for name, definition in agent.definitions.items()
+                         if "knowledge_search" in definition.tools}
+    retrieval(monkeypatch, agent)
+    source_ids = []
+
+    class BatchModel(Model):
+        async def ainvoke(self, messages, **options):
+            self.requests += 1
+            replies = [m for m in messages if m.type == "tool"]
+            if not replies:
+                return AIMessage(content="", tool_calls=[
+                    dict(id=key, name="knowledge_search", args={"query": key, "top_k": 1})
+                    for key in ("background", "validation")],
+                    response_metadata={"finish_reason": "tool_calls"})
+            assert [m.tool_call_id for m in replies] == ["background", "validation"]
+            batch = next(i for i, m in enumerate(messages) if getattr(m, "tool_calls", []))
+            assert messages[batch + 1:batch + 3] == replies
+            pages = [json.loads(m.content) for m in replies]
+            findings = []
+            if all(page.get("historical") for page in pages):
+                source_ids.extend(page["execution_id"] for page in pages)
+                findings = [dict(statement="Historical material",
+                    sources=[page["items"][0]["source_id"] for page in pages])]
+            return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=findings,
+                unresolved_questions=[], stop_reason="done")),
+                response_metadata={"finish_reason": "stop"})
+
+    agent.tool_model = BatchModel()
+
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            runtime, _ = await seed(sessions)
+            invocation = InvestigationInvocation(runtime=runtime)
+            output = await runner.ainvoke(context=invocation)
+            assert output["round_complete"] and agent.rounds == 2
+            assert agent.tool_model.requests == 3
+            assert sorted(event for event in agent.events if event.startswith("search:")) == [
+                "search:background", "search:validation"]
+            assert len(set(source_ids)) == 2
+            finding, = output["observation"].findings
+            assert [source.execution_id for source in finding.sources] == source_ids
+            async with sessions() as session:
+                bindings = list(await session.scalars(select(PlanTaskRow)))
+                assert len(bindings) == 2 and len({b.agent_id for b in bindings}) == 1
+                assert sum(b.resume_from is not None for b in bindings) == 1
+            await runner.ainvoke(context=invocation)
+            assert agent.tool_model.requests == 3
+
     asyncio.run(scenario())

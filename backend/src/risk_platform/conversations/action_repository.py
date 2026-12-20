@@ -9,6 +9,7 @@ from risk_platform.workflow.persistence.contracts import canonical_json, input_d
 from . import repository as chat
 from .contracts import ChatDraft, ToolInvocation, ChatResponse, EntryActionState
 from .models import ConversationRow, ChatTurnRow, EntryDecisionRow
+from .tools import EntryTargetError
 
 DECISION = TypeAdapter(ChatDraft | ToolInvocation)
 TERMINAL = {"ANSWERED", "REJECTED", "SUCCEEDED", "FAILED", "UNCERTAIN", "CANCELLED"}
@@ -64,6 +65,24 @@ async def state(session, turn):
         investigation_id=row.investigation_id if row else None, result=result)
 
 
+async def investigation_question(session, turn, arguments):
+    """只补入经授权会话中已结束的前序用户原文。"""
+    source_number = arguments.source_turn_number
+    if source_number is None:
+        return turn.user_text
+    original = await session.scalar(select(ChatTurnRow.user_text).where(
+        ChatTurnRow.conversation_id == turn.conversation_id,
+        ChatTurnRow.actor_id == turn.actor_id,
+        ChatTurnRow.turn_number == source_number,
+        ChatTurnRow.turn_number < turn.turn_number,
+        ChatTurnRow.status == "SUCCEEDED",
+    ))
+    if original is None:
+        raise EntryTargetError("没有找到本次引用的前序用户消息，请明确要核实的内容。")
+    return (f"本轮调查请求：{turn.user_text}\n\n"
+            f"被引用的用户原话（第 {source_number} 轮，待核实）：{original}")
+
+
 async def begin(session, request, *, actor, authorize):
     turn_id = chat.stable_id("turn-", actor, request.request_id)
     await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
@@ -88,6 +107,11 @@ async def save_decision(session, turn, request, value, *, rejection=None):
     if input_digest(request) != turn.request_digest:
         raise chat.ChatConflictError("决策输入不能替换原始消息")
     call = isinstance(value, ToolInvocation)
+    if call and value.name == "start_investigation" and rejection is None:
+        try:
+            await investigation_question(session, turn, value.arguments)
+        except EntryTargetError as error:
+            rejection = str(error)
     case_id = None
     if call:
         case_id = (value.arguments.investigation_id if value.name == "get_investigation_progress"

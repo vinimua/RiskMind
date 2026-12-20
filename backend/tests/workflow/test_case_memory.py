@@ -1,11 +1,9 @@
 """分类记忆：失败不变零命中，历史限制不被截断，模型收到集中来源。"""
-import json
 from datetime import datetime, timezone
-from types import SimpleNamespace
 import pytest
 from risk_platform.memory.contracts import MemoryContent, MemoryRecord, MemoryScope
 from risk_platform.memory.context import assemble_context, model_context
-from risk_platform.memory.investigation_memory import extract_memory
+from risk_platform.memory.investigation_memory import compact_round
 from risk_platform.workflow.persistence.contracts import canonical_json
 from risk_platform.workflow.observation import RoundObservation, ExecutionObservation, ObservationError
 
@@ -30,11 +28,20 @@ def assemble(memories=(), max_chars=12000):
 @pytest.mark.parametrize("status,outcome", [("FAILED", "EXECUTION_FAILED"),
     ("REJECTED", "EXECUTION_REJECTED"), ("SUCCEEDED", "EMPTY_RESULT")])
 def test_extraction_preserves_status_and_source(status, outcome):
-    value = extract_memory(investigation_id="I", source_result_id="result", observation=observation(status, outcome))
-    text = value.content.execution_summaries[0]
-    assert f"status={status}" in text and f"outcome={outcome}" in text and "execution=E1" in text
-    assert value.source_id == "result"
-    assert extract_memory(investigation_id="I", source_result_id="result", observation=observation(status, outcome)) == value
+    original = observation(status,outcome).model_dump(mode="json")
+    tasks = [dict(round_id="R1",observation_id="O1",task_id="T1",status="FAILED",
+                  execution_refs=["E1"],findings=[],unresolved_questions=["重新核实"])]
+    value = compact_round(original,tasks,"result")
+    execution = value["summary"]["executions"][0]
+    assert (execution["status"],execution["outcome"],execution["execution_id"]) == (status,outcome,"E1")
+    assert value["source_id"] == "result"
+    assert value["summary"]["error"]["code"] == "NO_KNOWLEDGE"
+    assert value["summary"]["stop_reason"] == "No materials"
+    assert value["unresolved_questions"] == []
+    assert value["task_refs"][0]["unresolved_questions"] == ["重新核实"]
+    assert compact_round(original,tasks,"result") == value
+    with pytest.raises(ValueError,match="来源"):
+        compact_round(original,[dict(tasks[0],observation_id="other")],"result")
 
 
 def test_no_history_is_explicit_and_cross_case_is_rejected():
@@ -62,33 +69,8 @@ def test_finding_and_original_limit_are_kept_together():
     assert value.memories[0].source_id == "result"
 
 
-def test_agent_receives_grouped_content_in_both_model_requests():
-    from risk_platform.agents.investigation import InvestigationAgent
-    from risk_platform.workflow.contracts import InitialPlanningInput, UserQuery
-    from risk_platform.execution.tools import TOOL_DEFINITIONS
-    from tool_model_helpers import ToolModelStub, tool_response
-    calls = []
-    def create(**kwargs):
-        calls.append(kwargs)
-        return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
-            content=json.dumps({"goal": "调查", "tasks": [{"agent_name":"knowledge-investigator", "objective": "查历史", "expected_result": "线索"}]})))])
-    tool_model = ToolModelStub(tool_response())
-    agent = InvestigationAgent(SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), "test", tool_model=tool_model)
-    source = InitialPlanningInput(user_query=UserQuery(query="原因"), available_capabilities=["KNOWLEDGE_RETRIEVAL"])
-    context = assemble((memory(),))
-    plan = agent.initial_plan(source, memory_context=context, agent_catalogue=[agent.definitions["knowledge-investigator"].model_dump(mode="json")], skill_catalogue=agent.skill_directory.snapshot())
-    for text in (calls[0]["messages"][1]["content"],):
-        payload = json.loads(text)
-        record = payload["historical_memory"]["memory"]["memories"][0]
-        assert record["source_id"] == "result" and record["content"]["historical_findings"]
-        assert "actor_id" not in payload and "authorize" not in payload
-
-
-def test_follow_ups_preserve_unresolved_questions():
-    source = observation().model_copy(update={"status": "SUCCEEDED", "error": None,
-        "unresolved_questions": ("Label maturity?", "Version change?"),
-        "action": "CONTINUE", "stop_reason": None})
-    source = RoundObservation.model_validate_json(source.model_dump_json())
-    record = extract_memory(investigation_id="I", source_result_id="result", observation=source)
-    assert record.content.follow_ups == ("Label maturity?", "Version change?")
-    assert record.content.item_count() == 3
+def test_compaction_rejects_foreign_execution():
+    task = dict(round_id="R",observation_id="O1",task_id="T",status="PARTIAL",execution_refs=["E1"],
+                findings=[dict(statement="疑似错误",sources=[dict(execution_id="E2")])],unresolved_questions=[])
+    with pytest.raises(ValueError,match="来源执行"):
+        compact_round(observation().model_dump(mode="json"),[task],"result")

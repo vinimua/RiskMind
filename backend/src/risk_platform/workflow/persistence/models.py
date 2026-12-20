@@ -97,7 +97,7 @@ class AcceptedPlanRow(PayloadRow, Base):
         ForeignKeyConstraint(["investigation_id", "round_id"], ["investigation_rounds.investigation_id", "investigation_rounds.round_id"]),
         UniqueConstraint("plan_id", "investigation_id", "round_id", name="uq_ledger_plan_identity"),
         UniqueConstraint("round_id", "plan_version", name="uq_ledger_plan_version"),
-        CheckConstraint("schema_version IN (1,2,3,4,5) AND plan_version > 0", name="ck_ledger_plan"),
+        CheckConstraint("schema_version IN (1,2,3,4,5,6) AND plan_version > 0", name="ck_ledger_plan"),
     )
 
 

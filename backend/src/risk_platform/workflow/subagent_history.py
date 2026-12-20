@@ -1,6 +1,7 @@
 """子 Agent 续接关联与历史读取；执行事实仍只保存在阶段账本。"""
+
+from risk_platform.agents.subagents import tool_step_id
 import json
-import asyncio
 from dataclasses import replace
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -20,7 +21,7 @@ from risk_platform.workflow.observation import project_tool_results
 # 等待后重新检查本地权限
 #     ↓
 # 返回历史
-async def load_authorized_history(sessions, task, *, runtime):
+async def load_authorized_history(sessions, task, *, runtime, execution=None):
     """供计划接受与任务执行共用：远端授权在事务外，等待后重验本地权限。"""
     from risk_platform.execution.tools import tool_definition
     async with sessions() as session:
@@ -29,9 +30,9 @@ async def load_authorized_history(sessions, task, *, runtime):
     checks = {tool_definition(r.tool_name).authorize_reuse for r in results if r.payload is not None} - {None}
     if not checks:
         return history, results, model
-    async with asyncio.timeout(runtime.timeout_seconds):
-        for check in checks:
-            await check(runtime)
+    from .tool_slots import reauthorize_tool_results
+    await reauthorize_tool_results(checks, runtime=runtime, execution=execution,
+        sessions=sessions, agent_id=task.agent_id)
     async with sessions() as session:
         await access.authorize_run(session, runtime)
         return await authorize_history(session, task, runtime=runtime)
@@ -112,6 +113,12 @@ async def authorize_history(session, task, *, runtime):
         past = replace(runtime, round=ledger._read(await session.get(RoundRow, final.round_id), RoundRecord))
         await access.authorize_run(session, past)
         plan = ledger._read(await session.get(AcceptedPlanRow, final.plan_id), AcceptedPlan)
+        for ref, result in (await ledger.referenced_execution_results(session, previous,
+                investigation_id=final.investigation_id)).items():
+            access._check_registered_result(result, past)
+            if ref not in seen:
+                seen.add(ref)
+                results.append(result)
         selected = list(await session.execute(select(OperationRow, ResultRow)
             .join(InvestigationRunSelectionRow, InvestigationRunSelectionRow.operation_key == OperationRow.operation_key)
             .join(ResultRow, ResultRow.result_id == InvestigationRunSelectionRow.result_id)
@@ -124,62 +131,19 @@ async def authorize_history(session, task, *, runtime):
             if artifact.execution is not None:
                 access._check_registered_result(artifact.execution, past)
             steps[operation.step_id] = artifact
-        for index in range(outcome.model_calls):
-            tool = steps.get(f"tool-{index}")
-            if tool is not None and tool.execution.execution_id not in seen:
-                seen.add(tool.execution.execution_id)
-                results.append(tool.execution)
+        for key in sorted(steps, key=lambda step: tuple(map(int, step.split("-")[1:]))):
+            result = steps[key].execution
+            if result.execution_id not in seen:
+                seen.add(result.execution_id)
+                results.append(result)
         history.append((previous, plan, outcome, steps))
     return history, results, chain[-1][1].model_name if chain else None
 
 
-async def latest_context(session, history):
-    """先定位已提交摘要，再按边界跳过被覆盖的模型步骤。"""
-    from .subagent_context import validate_context
-    for previous, plan, _, _ in reversed(history):
-        rows = await session.execute(select(OperationRow, ResultRow)
-            .join(InvestigationRunSelectionRow, InvestigationRunSelectionRow.operation_key == OperationRow.operation_key)
-            .join(ResultRow, ResultRow.result_id == InvestigationRunSelectionRow.result_id)
-            .where(OperationRow.plan_id == plan.plan_id, OperationRow.task_id == previous.task_id,
-                   OperationRow.operation_type == "AGENT_CONTEXT", (OperationRow.step_id.like("compact-%") | OperationRow.step_id.like("overflow-%"))))
-        contexts = [(tuple(map(int, op.step_id.split("-")[1:])), ledger.read_artifact(row).context) for op, row in rows]
-        contexts = [(key, value) for key, value in contexts if value["kind"] == "compact"]
-        if contexts:
-            return validate_context(max(contexts, key=lambda item: item[0])[1])
-    return None
-
-
-async def history_messages(session, history, *, context=None):
-    """执行入口才读取模型步骤；一次投影同时产生工具消息与实际可引用范围。"""
-    from .subagent_context import mark, summary_message
-    messages, shown = ([summary_message(context)] if context else []), {}
-    boundary = context["through"] if context else None
-    if boundary and boundary["task_id"] not in {entry[0].task_id for entry in history}:
-        raise ledger.LedgerIntegrityError("摘要边界不属于当前续接链")
-    passed = boundary is None
+async def history_messages(session, history):
+    """执行入口才读取模型步骤；引用范围在移出旧正文后按最终消息计算。"""
+    messages = []
     for previous, plan, outcome, tools in history:
-        if not passed and previous.task_id != boundary["task_id"]:
-            continue
-        start = boundary["step"] + 1 if not passed else 0
-        passed = True
-        if start > outcome.model_calls:
-            continue
-        if start == outcome.model_calls and start > 0:
-            # 只查询末步是否为最终回答，不重新加载已覆盖的模型正文。
-            from sqlalchemy import func
-            from sqlalchemy.dialects.postgresql import JSONB
-            final_covered = await session.scalar(select(func.jsonb_array_length(
-                ResultRow.payload.cast(JSONB)["message"]["tool_calls"]) == 0)
-                .join(InvestigationRunSelectionRow, InvestigationRunSelectionRow.result_id == ResultRow.result_id)
-                .join(InvestigationRunRow, InvestigationRunRow.run_id == InvestigationRunSelectionRow.run_id)
-                .join(OperationRow, OperationRow.operation_key == ResultRow.operation_key)
-                .where(InvestigationRunRow.plan_id == plan.plan_id, OperationRow.plan_id == plan.plan_id,
-                    OperationRow.task_id == previous.task_id, OperationRow.operation_type == "AGENT_MODEL",
-                    OperationRow.step_id == f"model-{outcome.model_calls-1}"))
-            if final_covered is None:
-                raise ledger.LedgerIntegrityError("摘要边界对应的末次模型步骤缺失")
-            if final_covered:
-                continue
         rows = await session.execute(select(OperationRow, ResultRow)
             .join(InvestigationRunSelectionRow, InvestigationRunSelectionRow.operation_key == OperationRow.operation_key)
             .join(InvestigationRunRow, InvestigationRunRow.run_id == InvestigationRunSelectionRow.run_id)
@@ -187,52 +151,53 @@ async def history_messages(session, history, *, context=None):
             .where(InvestigationRunRow.plan_id == plan.plan_id, OperationRow.plan_id == plan.plan_id,
                    OperationRow.task_id == previous.task_id,
                    ((OperationRow.operation_type == "AGENT_MODEL") |
-                    ((OperationRow.operation_type == "AGENT_CONTEXT") & OperationRow.step_id.like("read-%"))),
-                   OperationRow.step_id.not_in([step for i in range(start) for step in (f"model-{i}", f"read-{i}")])))
+                    ((OperationRow.operation_type == "AGENT_CONTEXT") & OperationRow.step_id.like("read-%")))))
         models = {ledger.read_operation(op).step_id: ledger.read_artifact(row) for op, row in rows}
-        messages.append(mark(HumanMessage(content=json.dumps(dict(task=previous.objective,
+        messages.append(HumanMessage(content=json.dumps(dict(task=previous.objective,
             goal=plan.plan.goal, expected_result=previous.expected_result, historical=True,
             method_refs=[{key: m[key] for key in ("name", "resource", "digest")} for m in previous.agent_materials]),
-            ensure_ascii=False)), previous.task_id, -1))
+            ensure_ascii=False)))
         final_response = False
-        for index in range(start, outcome.model_calls):
+        for index in range(outcome.model_calls):
             artifact = models.get(f"model-{index}")
             if artifact is None:
                 raise ledger.LedgerIntegrityError("子 Agent 历史缺少已提交模型步骤")
-            response = mark(AIMessage.model_validate(artifact.message), previous.task_id, index)
-            tool = tools.get(f"tool-{index}")
+            response = AIMessage.model_validate(artifact.message)
             if response.tool_calls:
                 read = models.get(f"read-{index}")
                 if read is not None:
+                    if read.context["kind"] == "rejected_batch":
+                        messages.append(response)
+                        messages.extend(ToolMessage(tool_call_id=item["id"], status="error",
+                            content=json.dumps({"error": read.context["reason"], "executed": False})) for item in response.tool_calls)
+                        continue
                     if (len(response.tool_calls) != 1 or response.tool_calls[0]["name"] != "read_execution_result"
                             or response.tool_calls[0]["id"] != read.context["call_id"]):
                         raise ledger.LedgerIntegrityError("历史补读请求与结果不配对")
-                    body = read.context["body"]
-                    messages.extend((response, mark(ToolMessage(tool_call_id=read.context["call_id"],
-                        content=json.dumps(body, ensure_ascii=False)), previous.task_id, index)))
-                    shown.setdefault(body["execution_id"], set()).update(i["reference_id"] for i in body["items"])
+                    body = read.context["body"] | {"historical": True}
+                    messages.extend((response, ToolMessage(tool_call_id=read.context["call_id"],
+                        content=json.dumps(body, ensure_ascii=False))))
                     continue
-                if tool is None:
-                    # 预算终止可能发生在提出调用之后；该调用没有执行，不移交给新任务。
-                    if index != outcome.model_calls - 1:
-                        raise ledger.LedgerIntegrityError("历史中间步骤缺少工具结果")
+                batch = [tools.get(tool_step_id(index, position, len(response.tool_calls)))
+                         for position in range(len(response.tool_calls))]
+                if index == outcome.model_calls - 1 and (not any(batch) or
+                        (outcome.stop_reason == "TOOL_QUEUE_TIMEOUT" and not all(batch))):
                     continue
-                if len(response.tool_calls) != 1 or tool.execution is None or response.tool_calls[0]["name"] != tool.execution.tool_name:
-                    raise ledger.LedgerIntegrityError("历史工具交互不完整")
-                content = project_tool_results([tool.execution], max_tokens=5000)[0]
-                content["historical"] = True
-                shown[tool.execution.execution_id] = {item["reference_id"] for item in content["items"]}
-                messages.extend((response, mark(ToolMessage(tool_call_id=response.tool_calls[0]["id"],
-                    content=json.dumps(content, ensure_ascii=False)), previous.task_id, index)))
+                messages.append(response)
+                for item, tool in zip(response.tool_calls, batch, strict=True):
+                    if tool is None or tool.execution is None or item["name"] != tool.execution.tool_name:
+                        raise ledger.LedgerIntegrityError("Incomplete historical tool batch")
+                    content = project_tool_results([tool.execution], max_tokens=5000)[0]
+                    content["historical"] = True
+                    messages.append(ToolMessage(tool_call_id=item["id"],
+                        content=json.dumps(content, ensure_ascii=False)))
             elif index == outcome.model_calls - 1:
-                messages.append(mark(AIMessage(content=json.dumps(outcome.model_dump(mode="json"), ensure_ascii=False)),
-                    previous.task_id, index))
+                messages.append(AIMessage(content=json.dumps(outcome.model_dump(mode="json"), ensure_ascii=False)))
                 final_response = True
         if not final_response:
             # 系统预算结算没有对应的最终模型回答，此时才补充正式任务结果。
-            messages.append(mark(AIMessage(content=json.dumps(outcome.model_dump(mode="json"), ensure_ascii=False)),
-                previous.task_id, outcome.model_calls))
-    return messages, shown
+            messages.append(AIMessage(content=json.dumps(outcome.model_dump(mode="json"), ensure_ascii=False)))
+    return messages
 
 # 这里会锁定 agent_id 对应的接受操作，数据库还对 resume_from 设置唯一约束。
 # 因此两个请求同时尝试：

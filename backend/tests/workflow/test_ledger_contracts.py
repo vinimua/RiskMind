@@ -14,7 +14,7 @@ def investigation():
 def accepted_plan():
     definition = AgentDefinition(name="knowledge", description="查背景", tools=("knowledge_search",), model="inherit",
         max_model_calls=4, max_tool_calls=3, max_tokens=20000, timeout_seconds=60, system_prompt="调查指定任务")
-    return AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
+    return AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1,
         plan=InvestigationPlan(goal="调查", tasks=[InvestigationTask(task_id="T0", objective="查历史",
             expected_result="线索", agent_name=definition.name, agent_definition=definition)]))
 

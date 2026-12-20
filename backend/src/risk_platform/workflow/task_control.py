@@ -1,6 +1,5 @@
 """任务级用户控制与正式结果读取；不调度任务，不保存第二份执行状态。"""
 import hashlib
-import asyncio
 import json
 from dataclasses import replace
 from typing import Literal
@@ -86,10 +85,10 @@ async def completed_task(sessions, call, task):
         outcome = ledger.read_artifact(row).task_result
     from risk_platform.execution.tools import tool_definition
     checks = {tool_definition(r.tool_name).authorize_reuse for r in results if r.payload is not None} - {None}
-    for check in checks:
-        async with asyncio.timeout(call.runtime.timeout_seconds):
-            await check(call.runtime)
     if checks:
+        from .tool_slots import reauthorize_tool_results
+        await reauthorize_tool_results(checks, runtime=call.runtime, execution=call.execution,
+            sessions=sessions, agent_id=task.agent_id)
         async with sessions() as session:
             await access.authorize_run(session, call.runtime)
             await call.execution.guard.check(session)
@@ -108,7 +107,7 @@ async def cancelled_outcome(sessions, call, task, *, model_name):
     historical = []
     if task.resume_from:
         from .subagent_history import load_authorized_history
-        _, historical, model_name = await load_authorized_history(sessions, task, runtime=call.runtime)
+        _, historical, model_name = await load_authorized_history(sessions, task, runtime=call.runtime, execution=call.execution)
     async with sessions() as session:
         await access.authorize_run(session, call.runtime)
         unknown = await session.scalar(select(ControlledActionRow).where(
@@ -131,9 +130,9 @@ async def cancelled_outcome(sessions, call, task, *, model_name):
     from risk_platform.execution.tools import tool_definition
     checks = {tool_definition(r.tool_name).authorize_reuse for r in current if r.payload is not None} - {None}
     if checks:
-        async with asyncio.timeout(call.runtime.timeout_seconds):
-            for check in checks:
-                await check(call.runtime)
+        from .tool_slots import reauthorize_tool_results
+        await reauthorize_tool_results(checks, runtime=call.runtime, execution=call.execution,
+            sessions=sessions, agent_id=task.agent_id)
         async with sessions() as session:
             await access.authorize_run(session, call.runtime)
             await call.execution.guard.check(session)

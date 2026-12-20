@@ -90,7 +90,7 @@ def _scoped_request(candidate, context: KnowledgeExecutionContext) -> KnowledgeS
 async def execute_knowledge_search(
     task: InvestigationTask, candidate_request, *, context: KnowledgeExecutionContext,
     authorize: Callable[[str, str, KnowledgeExecutionContext], bool],
-    session_factory=None, embedding_client=None, milvus_client=None,
+    session_factory=None, embedding_client=None, milvus_client=None, plan_search=None, rerank=None,
 ) -> TaskExecutionResult:
     """可信调用方提供 Task/context/鉴权器；模型只提供候选 query/filters/top_k。
 
@@ -134,6 +134,7 @@ async def execute_knowledge_search(
             retrieved = await retrieve_dense_children(
                 request, index_profile=context.index_profile, session_factory=session_factory,
                 embedding_client=embedding_client, milvus_client=milvus_client,
+                plan_search=plan_search, live_rerank=rerank,
             )
             resolved = await resolve_knowledge_contexts(retrieved, session_factory=session_factory)
             payload = KnowledgeExecutionPayload(request=request, retrieved=retrieved, resolved=resolved)

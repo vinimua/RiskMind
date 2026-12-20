@@ -61,10 +61,25 @@ def test_real_protocol_discovery_queries_pages_and_references(metric):
             catalogue = await client.call("list_metric_definitions", DefinitionRequest(model_id="M", metric=metric))
             assert len(catalogue.items) == 1 and catalogue.data_kind == "TEST"
             page = await client.call("query_model_metrics", query(metric))
-            following = await client.call("query_model_metrics", query(metric, page.next_cursor))
+            from risk_platform.execution.contracts import TaskExecutionResult
+            from risk_platform.workflow.observation import project_tool_results, result_page
+            now = datetime.now(timezone.utc)
+            first = TaskExecutionResult(execution_id="E1", task_id="T1", tool_name="query_model_metrics",
+                result_version="1", capability="FACT_RETRIEVAL", status="SUCCEEDED",
+                started_at=now, completed_at=now, payload=page.model_dump(mode="json"))
+            arguments = project_tool_results([first])[0]["next_page_arguments"]
+            assert arguments == result_page(first)["next_page_arguments"]
+            assert arguments == query(metric, page.next_cursor).model_dump(mode="json")
+            following = await client.call("query_model_metrics", MetricQuery.model_validate(arguments))
+            last = first.model_copy(update={"payload": following.model_dump(mode="json")})
+            assert "next_page_arguments" not in project_tool_results([last])[0]
             assert page.result_set_version == following.result_set_version
             assert page.items[0].reference_id != following.items[0].reference_id
             assert observation_items(page)[0]["content"]["data_kind"] == "TEST"
+            content = result_page(first)["items"][0]["content"]
+            assert content == project_tool_results([first])[0]["items"][0]["content"]
+            for key in ("model_id", "metric", "definition_version", "group_by", "start_date", "end_date"):
+                assert content[key] == page.request.model_dump(mode="json")[key]
             validate_reference({"reference_id":"row-1"}, page)
             with pytest.raises(ValueError):
                 validate_reference({"reference_id":"other"}, page)
@@ -126,3 +141,74 @@ def test_registry_binds_definition_and_query_schemas_together():
     declarations = [convert_to_openai_tool(d.tool) for d in (MODEL_METRICS, METRIC_DEFINITIONS)]
     assert {d["function"]["name"] for d in declarations} == {"query_model_metrics", "list_metric_definitions"}
     assert "model_id" in declarations[1]["function"]["parameters"]["properties"]
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_overlapping_queries_on_one_mcp_session(denied):
+    from risk_platform.execution.metrics import MetricsServiceError
+
+    async def scenario():
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        completion_order = []
+
+        class OverlappingSource(Source):
+            async def query(self, actor, request):
+                assert actor == "alice"
+                if request.metric == "sample_count":
+                    first_entered.set()
+                    await release_first.wait()
+                try:
+                    return await super().query(actor, request)
+                finally:
+                    completion_order.append(request.metric)
+
+        async def authenticate(ctx):
+            return "alice"
+
+        server = build_metrics_server(authenticate=authenticate, source=OverlappingSource())
+        async with Client(server) as session:
+            client = MetricsClient(session)
+            first_request = query()
+            second_request = query("missing_rate").model_copy(
+                update={"model_id": "forbidden"} if denied else {})
+            first = asyncio.create_task(client.call("query_model_metrics", first_request))
+            try:
+                await first_entered.wait()
+                if denied:
+                    with pytest.raises(MetricsServiceError, match="METRICS_ACCESS_DENIED"):
+                        await client.call("query_model_metrics", second_request)
+                else:
+                    second = await client.call("query_model_metrics", second_request)
+                    assert second.request == second_request and second.items[0].value == 0.1
+                assert not first.done()
+            finally:
+                release_first.set()
+                page = await first
+            assert page.request == first_request and page.items[0].value == 100
+            assert completion_order == ["missing_rate", "sample_count"]
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_local_metrics_fixture_is_scoped_and_always_test_data():
+    from pathlib import Path
+    from runpy import run_path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "serve_local_metrics.py"
+    source = run_path(str(script))["LocalMetrics"]()
+
+    async def scenario():
+        model = "local-smoke-model"
+        request = MetricQuery(model_id=model, metric="KS", definition_version="1",
+            start_date="2026-11-01", end_date="2026-12-01")
+        catalogue = DefinitionPage.model_validate(await source.definitions(model, DefinitionRequest(model_id=model)))
+        assert catalogue.data_kind == "TEST" and {item.metric for item in catalogue.items} == {"KS", "PSI"}
+        page = MetricPage.model_validate(await source.query(model, request))
+        assert page.data_kind == "TEST" and page.request == request
+        with pytest.raises(PermissionError):
+            await source.query("local-metrics-other", request)
+        with pytest.raises(ValueError):
+            await source.query(model, request.model_copy(update={"definition_version": "2"}))
+
+    asyncio.run(scenario())

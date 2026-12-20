@@ -67,11 +67,23 @@ def test_multiple_old_results_can_be_projected_without_orphaning_calls():
 def test_planning_restore_uses_committed_projection_and_keeps_source():
     pair = read_pair("a", "read_skill", dict(name="quality",resource="SKILL.md",digest="v1",content="SOURCE"))
     events = [dict(kind="catalogue"), dict(kind="model",messages=pair[:1]), dict(kind="read",messages=pair[1:]),
-              dict(kind="context",through=0,summary=None,omitted_calls=["a"])]
+              dict(kind="context",omitted_calls=["a"])]
     restored = planning_messages(events)
     assert "SOURCE" not in restored[1]["content"]
     assert "SOURCE" in events[2]["messages"][0]["content"]
     assert restored[0]["tool_calls"][0]["id"] == restored[1]["tool_call_id"]
+
+
+def test_planning_replay_matches_budgeted_tool_messages():
+    first = read_pair("a", "read_skill", dict(name="quality", resource="SKILL.md", digest="v1", content="A " * 1000))
+    last = read_pair("b", "read_execution_result", dict(execution_id="E", items=["recent"]))
+    projected = project_read_messages(first + last, max_tokens=500, source_fields={
+        "read_skill": ("name", "resource", "digest"), "read_execution_result": ("execution_id",)})
+    assert json.loads(projected[1]["content"])["body_omitted"]
+    events = []
+    for pair in (first, last):
+        events.extend([dict(kind="model", messages=pair[:1]), dict(kind="read", messages=pair[1:])])
+    assert planning_messages([*events, dict(kind="context", omitted_calls=["a"])]) == projected
 
 
 def test_note_read_is_saved_as_complete_pair_before_continuation():
@@ -132,3 +144,9 @@ def test_after_read_budget_rebuilds_old_history_before_next_model_call(monkeypat
     asyncio.run(ChatAgent("test",tool_model=model).decide("解释",
         history=[dict(role="user",content="old "*1200)],memory_index=INDEX,read_memory=read,fit_context=fit))
     assert reserves and len(model.calls)==2
+
+def test_planning_rebuilds_from_original_events_without_generated_summary():
+    pair = read_pair("a", "read_skill", dict(name="quality",resource="SKILL.md",digest="v1",content="SOURCE"))
+    events = [dict(kind="model", messages=pair[:1]), dict(kind="read", messages=pair[1:]),
+              dict(kind="context", through=2, summary="STALE", omitted_calls=[])]
+    assert planning_messages(events) == pair

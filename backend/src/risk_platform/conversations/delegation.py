@@ -118,11 +118,10 @@ async def owned(session, identity, generation):
 async def association(session, row):
     turn = await session.get(ChatTurnRow, row.turn_id)
     decision = await session.get(EntryDecisionRow, row.turn_id)
-    from .action_repository import read_decision
+    from .action_repository import investigation_question, read_decision
     saved = read_decision(decision, turn)
     if saved.name != "start_investigation" or decision.confirmed is not True or decision.status != "SUCCEEDED":
         raise chat.ChatConflictError("委派必须关联已接受的调查请求")
-    question = turn.user_text
     if row.continuation_id:
         from risk_platform.workflow.persistence.models import TaskControlRow
         from risk_platform.workflow.persistence import repository as ledger
@@ -131,6 +130,8 @@ async def association(session, row):
         if grant.kind != "CONTINUE" or grant.investigation_id != decision.investigation_id or grant.actor_id != turn.actor_id:
             raise chat.ChatConflictError("继续委派的授权与原案件不一致")
         question = grant.reason
+    else:
+        question = await investigation_question(session, turn, saved.arguments)
     return turn.actor_id, turn.conversation_id, decision.investigation_id, question
 
 

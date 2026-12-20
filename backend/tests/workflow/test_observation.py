@@ -163,7 +163,7 @@ def test_no_available_knowledge_never_calls_explanation_model(status, empty, out
 
 
 @pytest.mark.parametrize("fault", ["unknown", "duplicate", "incomplete", "wrong-context", "wrong-source", "wrong-quote", "failure-source"])
-def test_invalid_draft_rejects_entire_interpretation(fault):
+def test_invalid_draft_rejects_entire_interpretation(fault, caplog):
     results = [execution(), execution(1, "FAILED")]
     data = draft(results)
     finding = data["findings"][0]
@@ -184,6 +184,9 @@ def test_invalid_draft_rejects_entire_interpretation(fault):
     observed = run(results, data)
     assert observed.status == "INCONCLUSIVE" and observed.error.code == "OBSERVATION_INVALID"
     assert not observed.findings and observed.action == "STOP"
+    if fault == "wrong-quote":
+        assert "stage=formal_observation" in caplog.text and "unsupported_reference" in caplog.text
+        assert "不存在的引文" not in caplog.text
 
 
 @pytest.mark.parametrize("field", ["observation_id", "status", "created_at", "root_cause", "hypotheses", "evidence"])

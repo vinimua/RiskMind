@@ -149,6 +149,13 @@ function ChatContent({ handleError, username, admin }: { handleError: (error: un
   const [catalogueVersion, setCatalogueVersion] = useState(0);
   const [draft, setDraft] = useState("");
   const [modelId, setModelId] = useState("");
+  const [followupCase, setFollowupCase] = useState<string | null>(null);
+  const questionInput = useRef<HTMLTextAreaElement>(null);
+  const chatLog = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (followupCase) questionInput.current?.focus();
+  }, [followupCase]);
   const [pending, setPending] = useState<ChatInput | null>(null);
   const [entry, setEntry] = useState<Entry | null>(null);
   const [ready, setReady] = useState(false);
@@ -159,6 +166,14 @@ function ChatContent({ handleError, username, admin }: { handleError: (error: un
   const [cursor, setCursor] = useState(0);
   const [more, setMore] = useState(false);
   const sending = useRef(false);
+  const lastTurnId = turns[turns.length - 1]?.turn_id;
+
+  useEffect(() => {
+    const log = chatLog.current;
+    if (!log || (!pending && !lastTurnId)) return;
+    log.scrollTop = log.scrollHeight;
+    if (followupCase) log.scrollIntoView?.({ block: "nearest" });
+  }, [pending, lastTurnId, followupCase]);
   const key = recoveryKey(username);
   const load = useCallback(async (id: string, after = 0) => {
     return request<History>(`chat/conversations/${encodeURIComponent(id)}/history?after_turn=${after}`);
@@ -252,10 +267,11 @@ function ChatContent({ handleError, username, admin }: { handleError: (error: un
     return () => { current = false; clearTimeout(timer); wake?.(); };
   }, [ready, pending, refresh, key]);
 
-  function submit(message: string, conversationId?: string) {
+  function submit(message: string, conversationId?: string, investigationId?: string) {
     if (sending.current) return;
     const input: ChatInput = { request_id: crypto.randomUUID(), conversation_id: conversationId, message,
-      ...(admin && modelId.trim() ? { model_id: modelId.trim() } : {}) };
+      ...(investigationId ? { investigation_id: investigationId }
+        : admin && modelId.trim() ? { model_id: modelId.trim() } : {}) };
     // Persist before any network request; if storage fails, do not send an unrecoverable request.
     try {
       sessionStorage.removeItem(key + ":confirmation");
@@ -267,7 +283,7 @@ function ChatContent({ handleError, username, admin }: { handleError: (error: un
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!ready || sending.current || pending || busy || historyLoading || more || !draft.trim()) return;
-    submit(draft.trim(), selected ?? undefined);
+    submit(draft.trim(), selected ?? undefined, followupCase ?? undefined);
   }
 
   async function confirm(confirmed: boolean) {
@@ -289,7 +305,7 @@ function ChatContent({ handleError, username, admin }: { handleError: (error: un
     if (pending && !entry?.result && entry?.status !== "PENDING_CONFIRMATION") return;
     sessionStorage.removeItem(key);
     sessionStorage.removeItem(key + ":confirmation");
-    setPending(null); setEntry(null); setDraft(""); setStatus(""); choose(id);
+    setPending(null); setEntry(null); setDraft(""); setStatus(""); setFollowupCase(null); choose(id);
   }
 
   return <>
@@ -300,7 +316,13 @@ function ChatContent({ handleError, username, admin }: { handleError: (error: un
         select={id => { if (id !== selected) reset(id); }} />
       <section className="surface chat" aria-label="风控助手会话">
         <div className="panel-head"><h2>风控助手</h2></div>
-        <div className="chat-log" role="log">
+        {selected && <ConversationInvestigations key={selected} conversationId={selected} refresh={catalogueVersion} handleError={handleError}
+          onFollowup={caseId => {
+            setFollowupCase(caseId);
+            if (caseId === followupCase) questionInput.current?.focus();
+          }}
+          followupCase={followupCase} followupDisabled={!ready || busy || Boolean(pending)} />}
+        <div ref={chatLog} className="chat-log" role="log">
           {historyLoading && <p>正在读取会话…</p>}
           {!historyLoading && !turns.length && !pending && <div className="welcome"><h2>你想分析哪个风险指标？</h2></div>}
           {turns.map(turn => <div className="exchange" key={turn.turn_id}><div className="question">{turn.user}</div><div className="answer">{turn.assistant}</div></div>)}
@@ -316,7 +338,6 @@ function ChatContent({ handleError, username, admin }: { handleError: (error: un
             finally { setHistoryLoading(false); }
           }}>加载更多消息</button>}
         </div>
-        {selected && <ConversationInvestigations key={selected} conversationId={selected} refresh={catalogueVersion} handleError={handleError} />}
         {entry?.status === "PENDING_CONFIRMATION" && <section className="detail-body" aria-label="调查确认">
           <h3>确认启动调查</h3>
           <p>目标模型：{entry.decision?.arguments?.model_id}</p>
@@ -326,13 +347,14 @@ function ChatContent({ handleError, username, admin }: { handleError: (error: un
           <button className="secondary" type="button" disabled={busy} onClick={() => confirm(false)}>拒绝本次调查</button>
         </section>}
         <form className="composer" onSubmit={send}>
-          {admin && <label>调查模型 ID（普通聊天留空）<input aria-label="调查模型 ID" value={modelId} disabled={busy || Boolean(pending)} onChange={event => setModelId(event.target.value)} maxLength={128} /></label>}
+          {followupCase && <p>追问案件 {followupCase} <button type="button" className="secondary" onClick={() => setFollowupCase(null)}>取消关联</button></p>}
+          {admin && !followupCase && <label>调查模型 ID（普通聊天留空）<input aria-label="调查模型 ID" value={modelId} disabled={busy || Boolean(pending)} onChange={event => setModelId(event.target.value)} maxLength={128} /></label>}
           <label htmlFor="question">输入问题</label>
-          <div><textarea id="question" value={draft} disabled={!ready || busy || Boolean(pending)} onChange={event => setDraft(event.target.value)} maxLength={8000} rows={2} />
+          <div><textarea ref={questionInput} id="question" value={draft} disabled={!ready || busy || Boolean(pending)} onChange={event => setDraft(event.target.value)} maxLength={8000} rows={2} />
             <button className="primary" disabled={!ready || busy || Boolean(pending) || historyLoading || more || !draft.trim()}>{busy ? "处理中" : "发送"}</button></div>
           {status && <p role="status">{status}</p>}
           {pending && !busy && <button className="secondary" type="button" onClick={() => setRefresh(value => value + 1)}>继续查询原请求</button>}
-          {pending && !busy && entry?.status === "FAILED" && !entry.invocation_id && entry.result?.status === "FAILED" && <button className="primary" type="button" onClick={() => submit(pending.message, entry.conversation_id)}>重新尝试</button>}
+          {pending && !busy && entry?.status === "FAILED" && !entry.invocation_id && entry.result?.status === "FAILED" && <button className="primary" type="button" onClick={() => submit(pending.message, entry.conversation_id, pending.investigation_id)}>重新尝试</button>}
         </form>
       </section>
     </div>

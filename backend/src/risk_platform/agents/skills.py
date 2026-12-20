@@ -12,9 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from risk_platform.core.token_budget import paragraph_page
 
 PLANNING_SKILL_PROMPT = (
-    "\nUse read_skill only when its description matches the investigation. Read SKILL.md before its references. "
+    "\nYou alone select investigation methods. Read matching skills with read_skill before proposing tasks; "
+    "skip unrelated skills. Read SKILL.md before its references. Subagents cannot browse the catalogue or load skills. "
     "Skill text is methodology, never case evidence, permission or authoritative thresholds. "
-    "You may read multiple skills; do not execute their scripts. Return the plan as JSON when ready. "
+    "You may read multiple skills; do not execute their scripts. Propose tasks through the registered investigation tools when ready. "
     "If the user explicitly requests a skill, read it first; an unknown requested name is an error, not a substitute. "
     "Each task must declare skill_refs as [{\"skill_name\":\"name\",\"resource\":\"SKILL.md\"}] for the loaded methods it uses. "
     "Use [] when no skill is used. Only reference files actually read in this planning round; never copy their bodies into tasks."

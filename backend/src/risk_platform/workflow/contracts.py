@@ -84,6 +84,7 @@ class InvestigationTask(BaseModel):
     objective: str
     agent_name: str
     agent_definition: AgentDefinition
+    agent_arguments: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     agent_materials: tuple[dict, ...] = ()
     expected_result: str
     skill_refs: tuple[SkillMaterialRef, ...] = ()
@@ -93,6 +94,17 @@ class InvestigationTask(BaseModel):
     def selected_agent(self):
         if self.agent_name != self.agent_definition.name:
             raise ValueError("任务执行者与正式定义不一致")
+        if self.agent_arguments is not None:
+            from risk_platform.agents.task_tools import TASK_TOOLS
+            if self.agent_name not in TASK_TOOLS:
+                raise ValueError("任务执行者没有注册工具")
+            request = TASK_TOOLS[self.agent_name].args_schema.model_validate(self.agent_arguments)
+            if (request.objective, request.expected_result, request.resume_agent_id) != (
+                    self.objective, self.expected_result, self.agent_id if self.resume_from else None):
+                raise ValueError("工具参数与正式任务目标或续接身份不一致")
+            if tuple(SkillMaterialRef.model_validate(ref) for ref in request.skill_refs) != self.skill_refs:
+                raise ValueError("工具参数与正式方法引用不一致")
+            self.agent_arguments = request.model_dump(mode="json")
         return self
 
 

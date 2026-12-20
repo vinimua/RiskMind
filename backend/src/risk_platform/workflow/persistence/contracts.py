@@ -49,7 +49,7 @@ class SubagentBudget(BaseModel):
 
 
 class AcceptedPlan(LedgerContract):
-    schema_version: Literal[5] = 5
+    schema_version: Literal[5, 6] = 6
     investigation_id: Identity
     round_id: Identity
     plan_id: Identity
@@ -61,6 +61,8 @@ class AcceptedPlan(LedgerContract):
 
     @model_validator(mode="after")
     def pending_unique_tasks(self) -> Self:
+        if any((task.agent_arguments is not None) != (self.schema_version == 6) for task in self.plan.tasks):
+            raise ValueError("v6 计划必须完整保存工具参数，v5 历史计划不得添加参数")
         ids = [task.task_id for task in self.plan.tasks]
         for key in ids:
             TypeAdapter(Identity).validate_python(key)

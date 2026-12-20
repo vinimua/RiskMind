@@ -251,7 +251,7 @@ def validate_definition_reference(reference, payload):
 
 def definition_items(payload):
     return [dict(reference_id=f"definition-{i}",
-        content=item.model_dump(mode="json")) for i, item in enumerate(payload.items)]
+        content=dict(item.model_dump(mode="json"), data_kind=payload.data_kind)) for i, item in enumerate(payload.items)]
 
 
 async def authorize_reuse(runtime):
@@ -278,9 +278,17 @@ def validate_result(request, limits, payload):
 
 
 def observation_items(payload):
-    return [{"reference_id": item.reference_id, "content": dict(item.model_dump(mode="json"),
+    return [{"reference_id": item.reference_id, "content": dict(item.model_dump(mode="json", exclude={"reference_id"}),
+        model_id=payload.request.model_id, start_date=payload.request.start_date.isoformat(),
+        end_date=payload.request.end_date.isoformat(), group_by=payload.request.group_by,
         metric=payload.request.metric, definition_version=payload.request.definition_version,
         data_kind=payload.data_kind, result_set_version=payload.result_set_version)} for item in payload.items]
+
+
+def next_page_arguments(payload: MetricPage) -> dict | None:
+    if payload.next_cursor is None:
+        return None
+    return payload.request.model_dump(mode="json") | {"cursor": payload.next_cursor}
 
 
 def validate_reference(reference, payload):

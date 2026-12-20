@@ -185,8 +185,14 @@ test('confirmation response loss is recovered with the same persisted choice',as
 
 test('saved report shows failed task and sources without claiming investigation success',async()=>{
  window.history.replaceState(null,'','/chat?conversation=C');
- globalThis.fetch=async(url)=>{
+ const posts: unknown[] = [];
+ globalThis.fetch=async(url,options)=>{
   const path=String(url);
+  if(path.startsWith('/api/chat/requests/')) return Response.json({}, {status:404});
+  if(path==='/api/chat/messages') {
+   posts.push(JSON.parse(options!.body as string));
+   return Response.json({turn_id:'T2',conversation_id:'C',status:'ANSWERED',result:{status:'SUCCEEDED',answer:'带来源的回答'}});
+  }
   if(path.includes('/delegations')) return Response.json([{delegation_id:'D',investigation_id:'CASE',status:'DONE',cancel_requested:false,error:null,message:{report_id:'R',answer:'证据不足，无法判定',sources:['result-1']}}]);
   if(path==='/api/investigations/CASE/tasks') return Response.json([{plan_id:'P',task_id:'T',agent_name:'knowledge',status:'FAILED',stop_reason:'TOOL_FAILED'}]);
   return Response.json(base(path));
@@ -196,4 +202,13 @@ test('saved report shows failed task and sources without claiming investigation 
  assert.ok(view.getByText('knowledge · FAILED · TOOL_FAILED'));
  assert.ok(view.getByText('result-1'));
  assert.ok(view.getByText('回报已保存，请结合任务状态与证据阅读'));
+ fireEvent.click(view.getByRole('button',{name:'追问此回报'}));
+ assert.equal(view.getByRole('button',{name:'已选中此回报'}).getAttribute('aria-pressed'),'true');
+ assert.ok(view.getByText('追问案件 CASE'));
+ assert.equal(document.activeElement,view.getByLabelText('输入问题'));
+ fireEvent.change(view.getByLabelText('输入问题'),{target:{value:'请解释回报'}});
+ fireEvent.click(view.getByRole('button',{name:'发送'}));
+ await waitFor(()=>assert.equal(posts.length,1));
+ assert.deepEqual(posts[0],{request_id:(posts[0] as {request_id:string}).request_id,
+  conversation_id:'C',investigation_id:'CASE',message:'请解释回报'});
 });

@@ -15,7 +15,7 @@ from .planning_models import PlanningAttemptRow, PlanningRunRow
 
 def read_spec(row) -> PlanningInput:
     """只读取带稳定实例身份的规划输入，不隐式升级历史。"""
-    if row.schema_version != 4:
+    if row.schema_version not in (4, 5):
         raise ledger.LedgerIntegrityError("仅支持子 Agent 规划协议，旧单次工具计划不能恢复")
     return ledger._read(row, PlanningInput)
 
@@ -55,7 +55,8 @@ def validate(value, spec, source, *, task_concurrency=2, token_budget=100000):
     if any(not any(TOOL_DEFINITIONS[n].capability in allowed for n in t.agent_definition.tools) for t in plan.tasks):
         raise ValueError("初始计划只能使用当前调查允许的知识检索能力")
     # 只构造待接受值做校验；此处不会写入正式计划。
-    return AcceptedPlan(investigation_id=spec.execution.investigation_id,
+    return AcceptedPlan(schema_version=6 if value.schema_version == 5 else 5,
+        investigation_id=spec.execution.investigation_id,
         round_id=spec.execution.round_id, plan_id=spec.execution.plan_id, plan_version=1, plan=plan,
         task_concurrency=task_concurrency, token_budget=token_budget)
 

@@ -304,7 +304,7 @@ def test_acceptance_cannot_bind_different_plan_content_to_committed_candidate(da
                     from risk_platform.workflow.persistence.planning_contracts import PlanningCandidate
                     candidate = PlanningCandidate.model_validate_json(fact.candidate)
                     candidate.plan.goal = "人工替换后的不同计划"
-                    await ledger.accept_plan(session, AcceptedPlan(investigation_id="I", round_id="R",
+                    await ledger.accept_plan(session, AcceptedPlan(schema_version=5, investigation_id="I", round_id="R",
                         plan_id=root.plan_id, plan_version=1, plan=candidate.plan))
                     session.add(PlanningAcceptanceRow(run_id=root.run_id, plan_id=root.plan_id,
                         investigation_id="I", round_id="R", attempt_id=fact.attempt_id, actor_id="A"))

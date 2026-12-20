@@ -80,7 +80,9 @@ async def accept_plan(session: AsyncSession, value: AcceptedPlan) -> AcceptedPla
     value = _fresh(value)
     await _lock(session, f"record:{AcceptedPlanRow.__tablename__}:{value.plan_id}")
     if await session.get(AcceptedPlanRow, value.plan_id) is None:
+        from risk_platform.execution.tools import validate_task_conflicts
         from risk_platform.workflow.subagent_history import validate_resume
+        validate_task_conflicts(value.plan.tasks)
         for task in sorted(value.plan.tasks, key=lambda t: t.agent_id):
             await validate_resume(session, task, investigation_id=value.investigation_id, round_id=value.round_id)
     row, created = await _insert(session, AcceptedPlanRow, value.plan_id, value, plan_id=value.plan_id,
@@ -216,6 +218,24 @@ async def _observation_results(session, operation):
     return results
 
 
+async def referenced_execution_results(session, task, *, investigation_id):
+    """工具参数只能引用本案正式选定的不可变结果；数据权限由授权入口核验。"""
+    from .recovery_models import InvestigationRunSelectionRow
+    results = {}
+    for ref in (task.agent_arguments or {}).get("execution_refs", ()):
+        row = await session.scalar(select(ResultRow).join(OperationRow,
+            ResultRow.operation_key == OperationRow.operation_key).where(
+            ResultRow.execution_id == ref, OperationRow.investigation_id == investigation_id))
+        if row is None or await session.scalar(select(InvestigationRunSelectionRow.result_id).where(
+                InvestigationRunSelectionRow.result_id == row.result_id).limit(1)) is None:
+            raise ValueError("引用结果不存在、不属于本案或尚未正式选定")
+        result = read_artifact(row).execution
+        if result is None:
+            raise LedgerIntegrityError("执行引用没有工具结果")
+        results[ref] = result
+    return results
+
+
 async def task_execution_results(session, operation, *, inherited_results=None):
     """任务证据只允许本任务结果和固定续接链中的正式证据。"""
     # 授权入口传入本次已核验的来源；独立账本校验仍自行核对正式续接关系。
@@ -223,6 +243,8 @@ async def task_execution_results(session, operation, *, inherited_results=None):
     if inherited_results is None:
         plan = _read(await session.get(AcceptedPlanRow, operation.plan_id), AcceptedPlan).plan
         task = next(t for t in plan.tasks if t.task_id == operation.task_id)
+        inherited.update(await referenced_execution_results(session, task,
+            investigation_id=operation.investigation_id))
         if task.resume_from:
             from risk_platform.workflow.subagent_history import history_chain
             chain = await history_chain(session, task.resume_from, investigation_id=operation.investigation_id)

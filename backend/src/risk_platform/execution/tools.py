@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 from types import MappingProxyType
 from collections.abc import Callable, Awaitable
+from typing import Literal
 
 from pydantic import BaseModel
 from langchain_core.tools import StructuredTool
@@ -17,6 +18,8 @@ from risk_platform.execution.contracts import KnowledgeSearchToolRequest, Knowle
 from risk_platform.workflow.contracts import CapabilityType
 from risk_platform.workflow.runtime import InvestigationAction, InvestigationRuntimeContext, check_runtime
 from risk_platform.execution.actions import ApprovalPolicy, _authorize
+
+ResourceAccess = tuple[tuple[str, ...], Literal["READ", "WRITE"]]
 
 
 async def knowledge_search(config: RunnableConfig, **arguments):
@@ -32,7 +35,8 @@ async def knowledge_search(config: RunnableConfig, **arguments):
     trusted = binding.execution_context(runtime_context.timeout_seconds)
     return await knowledge.execute_knowledge_search(task, request, context=trusted,
         authorize=binding.authorizer(runtime_context), session_factory=binding.session_factory,
-        embedding_client=binding.embedding_client, milvus_client=binding.milvus_client)
+        embedding_client=binding.embedding_client, milvus_client=binding.milvus_client,
+        plan_search=binding.plan_search, rerank=binding.rerank)
 
 
 def _knowledge_execution_limits(runtime):
@@ -50,9 +54,12 @@ def _knowledge_validate_request(runtime, request):
 
 def _knowledge_authorize_result(runtime, result):
     from risk_platform.workflow.access import _check_execution
-    from risk_platform.workflow.knowledge_tool import knowledge_execution
-    _check_execution(result, knowledge_execution(runtime, InvestigationAction.READ))
-    return True
+    from risk_platform.workflow.knowledge_tool import knowledge_tool
+    binding = knowledge_tool(runtime)
+    trusted = binding.execution_context(runtime.timeout_seconds)
+    _check_execution(result, trusted)
+    return binding.authorizer(runtime, action=InvestigationAction.READ)(
+        trusted.actor_id, "knowledge:search", trusted)
 
 
 @dataclass(frozen=True)
@@ -84,12 +91,20 @@ class ToolDefinition:
     authorize_result: Callable[[InvestigationRuntimeContext, TaskExecutionResult], bool]
     # 核验结果与原请求、执行限制的对应关系。
     validate_result: Callable[[BaseModel, dict, BaseModel], None]
+    parallel_read: bool = False
     result_version: str = "1"
     approval: ApprovalPolicy | None = None
     # 仅供有远端数据权限的工具，在复用历史结果前重新核验；本地结果校验仍独立保留。
     authorize_reuse: Callable[[InvestigationRuntimeContext], Awaitable[None]] | None = None
+    task_accesses: Callable[[dict], tuple[ResourceAccess, ...]] | None = None
+    request_accesses: Callable[[InvestigationRuntimeContext, BaseModel], tuple[ResourceAccess, ...]] | None = None
+    continuation_arguments: Callable[[BaseModel], dict | None] | None = None
 
     def __post_init__(self):
+        if (self.task_accesses is None) != (self.request_accesses is None):
+            raise ValueError("资源工具必须同时声明任务范围和实际请求范围")
+        if self.parallel_read and self.approval is not None:
+            raise ValueError("An approval-controlled tool cannot be a parallel read")
         if not all(callable(function) for function in (
             self.execution_limits, self.validate_request,
             self.to_observation_items, self.validate_reference,
@@ -115,6 +130,7 @@ class ToolDefinition:
 # 模型选择后怎么校验
 # 链路是：
 KNOWLEDGE_SEARCH = ToolDefinition(
+    parallel_read=True,
     capability=CapabilityType.KNOWLEDGE_RETRIEVAL,
     tool=StructuredTool.from_function(
         coroutine=knowledge_search, name="knowledge_search",
@@ -162,7 +178,7 @@ REPORT_EXPORT = ToolDefinition(
 )
 MODEL_METRICS = ToolDefinition(
     tool=StructuredTool.from_function(coroutine=metrics.query_model_metrics,
-        name="query_model_metrics", description="查询已保存的模型指标；必须先读取指标定义，精确匹配口径版本和统计窗口；TEST结果不代表生产事实。",
+        name="query_model_metrics", description="查询已保存的模型指标；必须先读取指标定义，精确匹配口径版本和统计窗口。若结果给出 next_page_arguments，提交结果前用这些参数取下一页，保留已取得的各页证据。TEST结果不代表生产事实。",
         args_schema=metrics.MetricQuery, infer_schema=False),
     capability=CapabilityType.FACT_RETRIEVAL,
     execution_limits=metrics.execution_limits, validate_request=metrics.validate_request,
@@ -170,6 +186,7 @@ MODEL_METRICS = ToolDefinition(
     reference_model=metrics.MetricReference, validate_reference=metrics.validate_reference,
     authorize_result=metrics.authorize_result, validate_result=metrics.validate_result,
     authorize_reuse=metrics.authorize_reuse,
+    continuation_arguments=metrics.next_page_arguments,
 )
 METRIC_DEFINITIONS = ToolDefinition(
     tool=StructuredTool.from_function(coroutine=metrics.list_metric_definitions,
@@ -189,6 +206,37 @@ def tool_definition(name: str) -> ToolDefinition:
     if not isinstance(name, str) or name not in TOOL_DEFINITIONS:
         raise ValueError("工具未注册")
     return TOOL_DEFINITIONS[name]
+
+
+def validate_task_conflicts(tasks):
+    """任务内部允许先读后写。只比较不同任务声明的资源范围。"""
+    previous = {}
+    for task in tasks:
+        accesses = {}
+        for name in task.agent_definition.tools:
+            definition = TOOL_DEFINITIONS.get(name)
+            if definition is None or definition.task_accesses is None:
+                continue
+            for resource, mode in definition.task_accesses(task.agent_arguments or {}):
+                if mode == "WRITE" and definition.approval is None:
+                    raise ValueError("写入工具必须配置审批")
+                if mode == "WRITE" or resource not in accesses:
+                    accesses[resource] = mode
+        for resource, mode in accesses.items():
+            if resource in previous:
+                other_id, other_mode = previous[resource]
+                if "WRITE" in (mode, other_mode):
+                    raise ValueError(f"同轮任务 {other_id} 与 {task.task_id} 存在资源读写冲突")
+            previous[resource] = (task.task_id, mode)
+
+
+def validate_task_tool_access(definition, task, runtime, request):
+    if definition.request_accesses is None:
+        return
+    declared = set(definition.task_accesses(task.agent_arguments or {}))
+    actual = set(definition.request_accesses(runtime, request))
+    if not actual or not actual <= declared:
+        raise ValueError("工具调用超出正式任务的资源范围")
 
 
 def available_tools(capability: CapabilityType, runtime: InvestigationRuntimeContext) -> tuple[ToolDefinition, ...]:

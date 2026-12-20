@@ -68,7 +68,7 @@ async def seed(sessions, count=2, suffix=""):
                                       available_capabilities=["KNOWLEDGE_RETRIEVAL"])
         await ledger.register_investigation(session, InvestigationRecord(investigation_id="I"+suffix, created_by="A", planning_input=source))
         await ledger.register_round(session, RoundRecord(investigation_id="I"+suffix, round_id="R"+suffix, round_number=1))
-        await ledger.accept_plan(session, AcceptedPlan(investigation_id="I"+suffix, round_id="R"+suffix, plan_id="P"+suffix, plan_version=1,
+        await ledger.accept_plan(session, AcceptedPlan(schema_version=5, investigation_id="I"+suffix, round_id="R"+suffix, plan_id="P"+suffix, plan_version=1,
             plan=InvestigationPlan(goal="调查历史背景", tasks=[InvestigationTask(task_id=f"T{i}", objective="查历史",
                 agent_name="knowledge", agent_definition=Agent().definition, expected_result="线索") for i in range(count)])))
 
@@ -82,18 +82,19 @@ async def context(sessions, actor="A", permission=lambda *_: True, timeout=30, s
             action=InvestigationAction.READ if actor == "reader" else InvestigationAction.CONTINUE)
 
 
-def retrieval(monkeypatch, agent):
+def retrieval(monkeypatch, agent, *, case_text=None):
     route = {"collection": "physical-v1"}
     async def search(request, **_):
         task = request.query.split()[-1]
         agent.events.append("search:" + task)
         hit = KnowledgeHit(source=KnowledgeSourceRef(document_id="D-"+task, document_version="v1", chunk_id="C-"+task),
-            document_type="INCIDENT_REPORT", model_id="M", title="历史报告", section_path="原因", content="历史案例", rank=1)
+            document_type="INCIDENT_REPORT", model_id="M", title="历史报告", section_path="原因",
+            content=case_text or "历史案例", rank=1)
         return DenseChildRetrievalResult(snapshot=RetrievalRouteSnapshot(index_profile="parent-child-v1",
             collection=route["collection"], route_version=1), hits=(RetrievedKnowledgeHit(hit=hit, score=.8),))
     async def resolve(result, **_):
         return ContextResolutionResult(snapshot=result.snapshot, contexts=tuple(KnowledgeContext(context_id="P-"+row.hit.source.chunk_id,
-            content="历史案例说明需要核查当前数据", supporting_hits=(row.hit,)) for row in result.hits))
+            content=case_text or "历史案例说明需要核查当前数据", supporting_hits=(row.hit,)) for row in result.hits))
     monkeypatch.setattr(knowledge, "retrieve_dense_children", search)
     monkeypatch.setattr(knowledge, "resolve_knowledge_contexts", resolve)
     return route

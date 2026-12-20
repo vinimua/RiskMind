@@ -29,7 +29,7 @@ def test_model_timeout_is_local_and_replay_does_not_retry(database, monkeypatch,
     timed_out, interrupted = [], []
     async def model(model, messages, **options):
         import json
-        task = json.loads(messages[-1].content)["task"]
+        task = json.loads(messages[1].content)["task"]
         if task == "调查 knowledge" and (not after_tool or any(m.type == "tool" for m in messages)):
             timed_out.append(task)
             raise TimeoutError("模型请求超时")
@@ -278,7 +278,7 @@ def test_reauthorized_round_budget_excludes_previous_root_tasks(database, monkey
             runtime, _ = await seed(sessions)
             async def stop(model, messages, **options):
                 import json
-                if json.loads(messages[-1].content)["task"] == "调查 knowledge":
+                if json.loads(messages[1].content)["task"] == "调查 knowledge":
                     async with sessions() as session:
                         plan_id = await session.scalar(select(AcceptedPlanRow.plan_id))
                     await decide(sessions, runtime, plan_id, "knowledge", kind="CANCEL", reason="停止")

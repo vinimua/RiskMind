@@ -107,7 +107,7 @@ def test_tool_result_log_requires_reliable_phase_return(monkeypatch, caplog, com
 
     monkeypatch.setattr(phase_execution, "_phase", phase)
     call = SimpleNamespace(runtime=make_runtime(state(1)["planning_input"]),
-        execution=SimpleNamespace(identity=SimpleNamespace(investigation_id="I", round_id="R", plan_id="P")))
+        execution=SimpleNamespace(tool_slots=None, identity=SimpleNamespace(investigation_id="I", round_id="R", plan_id="P")))
     execute = partial(phase_execution.tool_phase, sessions=None, call=call,
         task_id="T0", step_id="tool-0", candidate={"query": "q", "top_k": 1}, tool_name="knowledge_search",
         capability=CapabilityType.KNOWLEDGE_RETRIEVAL)

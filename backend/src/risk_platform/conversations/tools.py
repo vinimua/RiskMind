@@ -15,7 +15,8 @@ _ENTRY_TOOLS = MappingProxyType({
     ),
     "start_investigation": (
         StartInvestigationArguments,
-        "用户明确要求对指定模型启动新调查时提出请求。只填写必需的 model_id。"
+        "用户明确要求对指定模型启动新调查时提出请求。填写 model_id。"
+        "若请求引用本会话的早期用户原话，填写对应的 source_turn_number。"
         "咨询、否定、假设或目标不明时不得调用。"
         "这只是建议，服务器须取得用户显式确认并鉴权后才执行；不能表示已创建案件。",
     ),

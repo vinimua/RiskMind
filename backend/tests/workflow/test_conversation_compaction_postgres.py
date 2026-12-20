@@ -69,11 +69,12 @@ def test_full_history_no_longer_discards_old_turns_or_clips_text(database):
     asyncio.run(scenario())
 
 
-def test_compaction_preserves_raw_text_reuses_summary_and_exposes_authorized_history(database,monkeypatch):
+@pytest.mark.parametrize("limit, expected_recent", [(3000, 1), (4500, 2)])
+def test_compaction_preserves_raw_text_reuses_summary_and_exposes_authorized_history(database,monkeypatch,limit,expected_recent):
     from fastapi import FastAPI
     from httpx import AsyncClient, ASGITransport
     from risk_platform.api.routes.entrypoints import router
-    monkeypatch.setattr(inputs,"CHAT_INPUT_LIMIT",3000)
+    monkeypatch.setattr(inputs,"CHAT_INPUT_LIMIT",limit)
     async def scenario():
         engine=create_async_engine(database);sessions=async_sessionmaker(engine,expire_on_commit=False)
         try:
@@ -83,7 +84,7 @@ def test_compaction_preserves_raw_text_reuses_summary_and_exposes_authorized_his
             assert result.result.status=="SUCCEEDED" and agent.summaries
             async with sessions() as s:
                 summary=await context.latest_summary(s,cid,"A")
-                assert 0<summary.through_turn_number<=6
+                assert summary.through_turn_number == len(ids) - expected_recent
                 assert summary.through_turn_id==ids[summary.through_turn_number-1]
                 raw=(await repository.history_turns(s,cid,"A"))["turns"]
                 assert len(raw)==9 and len(raw[0]["user"])>2000

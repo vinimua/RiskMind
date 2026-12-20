@@ -284,7 +284,8 @@ class EntryServices:
                 for dependency, dependency_operation in (await session.execute(dependencies)).all():
                     if artifact.message is not None and dependency.execution_id not in inherited:
                         # model-N 只见过 tool-0 到 tool-(N-1)，不把后续工具结果算作它的来源。
-                        if int(dependency_operation.step_id.removeprefix("tool-")) >= int(operation.step_id.removeprefix("model-")):
+                        tool_turn = int(dependency_operation.step_id.removeprefix("tool-").split("-", 1)[0])
+                        if tool_turn >= int(operation.step_id.removeprefix("model-")):
                             continue
                     if dependency.result_id not in seen:
                         rows.append((dependency, dependency_operation))
@@ -819,8 +820,9 @@ class EntryServices:
             # 启动调查分支：登记后台工作后返回
             if decision.name == "start_investigation":
                 from risk_platform.conversations.delegation import enqueue
+                question = await actions.investigation_question(session, turn, decision.arguments)
                 source = self._planning_source(actor, user_query=UserQuery(
-                    query=json.loads(row.request_payload)["message"], model_id=decision.arguments.model_id))
+                    query=question, model_id=decision.arguments.model_id))
                 await self._create_case(actor, row.investigation_id, source)
                 await actions.start(session, turn)
                 await enqueue(session, turn_id)

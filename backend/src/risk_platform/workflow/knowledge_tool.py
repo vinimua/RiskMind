@@ -25,6 +25,8 @@ class KnowledgeSearchTool:
     session_factory: Callable | None = field(default=None, kw_only=True, repr=False, compare=False)
     embedding_client: object | None = field(default=None, kw_only=True, repr=False, compare=False)
     milvus_client: object | None = field(default=None, kw_only=True, repr=False, compare=False)
+    plan_search: Callable | None = field(default=None, kw_only=True, repr=False, compare=False)
+    rerank: Callable | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def validate_binding(self, actor_id: str, resource: InvestigationResource) -> None:
         """知识工具必须绑定同一 actor 和案件模型；无模型范围必须显式许可。"""

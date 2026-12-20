@@ -100,12 +100,20 @@ class InvestigationRunner:
                           allow_planning=creating_plan or preparation is not None, control=control) as invocation:
             invocation = replace(invocation, task_concurrency=self._task_concurrency,
                 round_token_budget=self._round_token_budget)
-            # 每轮最多八次读取，主图需容纳读取回边及任务、解释节点。
-            config["recursion_limit"] = invocation.max_rounds * 24 + 10
+            # 每轮规划、执行、观察各一步；材料读取由规划阶段单独限额。
+            config["recursion_limit"] = invocation.max_rounds * 3 + 10
             snapshot = await self._graph.aget_state(config)
             # 旧拓扑的待执行节点不能静默跳过或映射；保留历史并明确拒绝。
-            if set(snapshot.next) - {"prepare_plan", "read_skill", "task_execution", "observation"}:
+            if set(snapshot.next) - {"prepare_plan", "task_execution", "observation"}:
                 raise ledger.LedgerIntegrityError("检查点包含旧拓扑节点，需要显式迁移后恢复")
+            import os
+            from risk_platform.workflow.tool_slots import ToolSlots
+            limit = snapshot.values.get("investigation_tool_concurrency")
+            if limit is None:
+                limit = 2 if snapshot.values else int(os.getenv("RISK_INVESTIGATION_TOOL_CONCURRENCY", "2"))
+            if type(limit) is not int or not 1 <= limit <= 8:
+                raise ValueError("Investigation tool concurrency must be between 1 and 8")
+            invocation = replace(invocation, tool_slots=ToolSlots(limit))
             from risk_platform.workflow.planning import current_round_call
             root = InvestigationInvocation(runtime=context, execution=invocation)
             active = await current_round_call(snapshot.values, root, sessions=self._sessions)
@@ -116,14 +124,18 @@ class InvestigationRunner:
                 from risk_platform.execution.actions import inspect as inspect_action
                 from risk_platform.workflow.persistence.models import TaskControlRow
                 from risk_platform.workflow.task_control import control_id
+                saved_actions = pauses[0].value["pending_actions"]
                 pending = [await inspect_action(self._sessions, action["action_id"], runtime=active.runtime)
-                    for action in pauses[0].value["pending_actions"]]
+                    for action in saved_actions]
                 async with self._sessions() as session:
                     cancelled = any([await session.get(TaskControlRow, control_id(active.execution.identity.plan_id,
                         action["task_id"], "CANCEL")) is not None and action["task_id"] not in pauses[0].value["cancelled_tasks"]
                         for action in pending])
-                unchanged = all(action["status"] == "PENDING_CONFIRMATION" or
-                    (action["status"] in {"EXECUTING", "UNCERTAIN"} and not action["resolved"]) for action in pending)
+                # EXECUTING 在取得运行锁后表示旧写入仍待核实，不能沿用旧的审批中断。
+                unchanged = all(action["status"] == saved["status"] and (
+                    action["status"] == "PENDING_CONFIRMATION" or
+                    (action["status"] == "UNCERTAIN" and not action["resolved"]))
+                    for saved, action in zip(saved_actions, pending, strict=True))
                 if unchanged and not cancelled:
                     return {"run_id": run_id, "investigation_id": case_id, "round_complete": False,
                         "status": pauses[0].value["status"], "pending_actions": pending}
@@ -133,7 +145,7 @@ class InvestigationRunner:
                 output = snapshot.values
             else:
                 interrupted = any(task.interrupts for task in snapshot.tasks)
-                initial = Command(resume=True) if interrupted else None if snapshot.values else to_checkpoint_data(dict(checkpoint_schema_version=3, run_id=run_id, plan_id=plan_id,
+                initial = Command(resume=True) if interrupted else None if snapshot.values else to_checkpoint_data(dict(checkpoint_schema_version=3, investigation_tool_concurrency=limit, run_id=run_id, plan_id=plan_id,
                     planning_input=context.investigation.planning_input))
                 output = await self._graph.ainvoke(initial, config, context=InvestigationInvocation(runtime=context, execution=invocation), durability="sync")
             if output.get("__interrupt__"):
@@ -151,10 +163,9 @@ class InvestigationRunner:
             checks = {tool_definition(result.tool_name).authorize_reuse for result in results if result.payload is not None}
             checks.discard(None)
             if checks:
-                import asyncio
-                async with asyncio.timeout(active.runtime.timeout_seconds):
-                    for check in checks:
-                        await check(active.runtime)
+                from .tool_slots import reauthorize_tool_results
+                await reauthorize_tool_results(checks, runtime=active.runtime, execution=active.execution,
+                    sessions=self._sessions, agent_id=None)
                 # 远端等待后再次核对本地权限、运行代次和正式结果，再向调用方返回。
                 await validate_checkpoint(output, active.execution, sessions=self._sessions, runtime=active.runtime)
             return dict(run_id=active.execution.identity.run_id, plan_id=output["plan_id"],

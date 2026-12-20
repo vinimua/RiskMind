@@ -6,10 +6,12 @@ import pytest
 from risk_platform.knowledge.contracts import KnowledgeFilters
 from risk_platform.knowledge.milvus import (
     EMBEDDING_DIMENSION,
+    bm25_search,
     dense_search,
     ensure_collection,
     flush,
     get_client,
+    hybrid_search,
     upsert_chunks,
 )
 
@@ -82,6 +84,14 @@ def test_collection_upsert_flush_and_dense_search() -> None:
         )
         assert (hits[0]["page_start"], hits[0]["page_end"]) == (7, 8)
         assert hits[0]["score"] == pytest.approx(1.0)
+        fused = hybrid_search(client, "修复缺失数据源", _vector(1), 2, candidate_k=5,
+                              filters=KnowledgeFilters(model_id="credit_v3"), collection=collection)
+        assert [hit["chunk_id"] for hit in fused] == ["chunk-credit-v3"]
+        assert 0 < fused[0]["score"] < 0.04
+        sparse = bm25_search(client, "修复缺失数据源", 5,
+                             filters=KnowledgeFilters(model_id="credit_v2"), collection=collection)
+        assert [hit["chunk_id"] for hit in sparse] == ["chunk-credit-v2"]
     finally:
         if client.has_collection(collection):
             client.drop_collection(collection)
+        client.close()

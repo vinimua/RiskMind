@@ -1,14 +1,11 @@
 """共用分类正文、集中来源、预算与恢复完整性。"""
 import ast
 from pathlib import Path
-from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
-from risk_platform.memory.contracts import MemoryContent, MemoryRecord, MemoryScope, AgentContext, ContextSnapshot
+from risk_platform.memory.contracts import MemoryContent, MemoryRecord, MemoryScope, AgentContext
 from risk_platform.memory.context import assemble_context
-from risk_platform.workflow.persistence.contracts import canonical_json, input_digest
-from risk_platform.memory.repository import read_context_snapshot, read_memory, _is_projection
-from risk_platform.workflow.persistence.repository import LedgerIntegrityError
+from risk_platform.workflow.persistence.contracts import canonical_json
 
 
 def chat(content=None, conversation="C"):
@@ -59,30 +56,6 @@ def test_source_and_content_constraints():
 def test_duplicate_records_are_checked():
     with pytest.raises(ValidationError, match="重复"):
         assemble((chat(), chat()))
-
-
-def test_projection_can_only_omit_whole_text_not_rewrite_reorder_or_duplicate():
-    original = chat(MemoryContent(follow_ups=("A", "B", "C")))
-    def projection(values):
-        return original.model_copy(update={"content": MemoryContent(follow_ups=values)})
-    assert _is_projection(projection(("A", "C")), original)
-    for values in (("C", "A"), ("A", "A"), ("changed",), ("A-prefix",)):
-        assert not _is_projection(projection(values), original)
-    assert not _is_projection(original.model_copy(update={"source_id": "OTHER"}), original)
-
-
-def test_current_readers_refuse_old_formats_before_parsing_and_check_digest():
-    for version in (1, 2, 3, 4, 5, 7):
-        with pytest.raises(LedgerIntegrityError, match="旧版"):
-            read_context_snapshot(SimpleNamespace(schema_version=version, payload="invalid-json"))
-    with pytest.raises(LedgerIntegrityError, match="旧版"):
-        read_memory(SimpleNamespace(schema_version=1, payload="invalid-json"))
-    snapshot = ContextSnapshot(run_id="call", stage="chat", context=assemble((chat(),)))
-    row = SimpleNamespace(schema_version=6, payload=canonical_json(snapshot), input_digest=input_digest(snapshot))
-    assert read_context_snapshot(row) == snapshot
-    row.input_digest = "0"*64
-    with pytest.raises(LedgerIntegrityError, match="摘要"):
-        read_context_snapshot(row)
 
 
 def test_generic_content_and_assembler_do_not_import_workflow_or_execution():

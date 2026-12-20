@@ -91,7 +91,8 @@ async def claim_turn(session, request, *, actor, authorize_conversation):
     return conversation_id, turn_id, None
 
 
-async def history_turns(session, conversation_id, actor, *, after_turn=0, limit=None, include_reads=False):
+async def history_turns(session, conversation_id, actor, *, after_turn=0, limit=None, include_reads=False,
+                        authorize_case_followup=None):
     conversation = await session.get(ConversationRow, conversation_id)
     if conversation is None or conversation.owner_id != actor:
         raise ChatNotFoundError("会话不可访问")
@@ -117,8 +118,9 @@ async def history_turns(session, conversation_id, actor, *, after_turn=0, limit=
         read_groups = {identity:_read_pairs(list(group)) for identity, group in groupby(read_rows, key=lambda r:r.turn_id)}
     for row, decision_row in rows:
         response = read_response(row)
-        if response.investigation_id is not None:
-            continue  # 案件追问同样不能经普通历史或摘要绕过数据权限。
+        if response.investigation_id is not None and (
+                authorize_case_followup is None or include_reads or row.action != "ENTRY_DECISION"):
+            continue
         if row.action == "ENTRY_DECISION":
             from .action_repository import read_decision
             from .contracts import ChatDraft
@@ -126,6 +128,8 @@ async def history_turns(session, conversation_id, actor, *, after_turn=0, limit=
                 raise ChatConflictError("新入口回答缺少可靠决策")
             if not isinstance(read_decision(decision_row, row), ChatDraft):
                 continue  # 工具结果不通过聊天历史绕过案件鉴权。
+            if response.investigation_id is not None and not await authorize_case_followup(response.investigation_id):
+                continue
         if row.action == "AUTO":
             if row.intent_payload is None:
                 raise ChatConflictError("自动路由结果缺少意图记录")

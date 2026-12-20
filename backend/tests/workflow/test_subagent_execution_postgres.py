@@ -276,6 +276,7 @@ def test_next_round_counts_tasks_instead_of_tool_calls(database, monkeypatch):
 @pytest.mark.parametrize("name,args", [
     ("query_model_metrics", {"model_id":"M"}),
     ("not_registered", {}),
+    ("read_skill", {"name": "performance-investigation"}),
     ("knowledge_search", {"query":"查询", "top_k":1, "actor_id":"other"}),
     ("parallel", {"query":"查询", "top_k":1}),
     ("invalid_json", {}),
@@ -294,7 +295,8 @@ def test_executor_cannot_escape_tools_or_parameter_contract(database, monkeypatc
                 response_metadata={"finish_reason":"tool_calls"})
         calls = [dict(id="bad", name="knowledge_search" if name in {"parallel", "truncated"} else name, args=args)]
         if name == "parallel":
-            calls.append(dict(id="second", name="knowledge_search", args=args))
+            # 允许并行只读，重复调用 ID 仍须在执行前拒绝。
+            calls.append(dict(id="bad", name="knowledge_search", args=args))
         return AIMessage(content="", tool_calls=calls,
             response_metadata={"finish_reason":"length" if name == "truncated" else "tool_calls"})
 
@@ -368,6 +370,56 @@ def test_invalid_final_answer_becomes_stable_failed_task(database, monkeypatch, 
                 outcome = ledger.read_artifact(row).task_result
                 assert outcome.status == "FAILED" and outcome.stop_reason == reason
             assert len(requests) == 1
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("repair", ["valid", "extra-field", "tool-call"])
+def test_invalid_final_schema_gets_one_tool_free_repair(database, monkeypatch, repair):
+    agent = Planner()
+    agent.definitions = {"knowledge": agent.definitions["knowledge"]}
+    retrieval(monkeypatch, agent)
+    requests, tool_choices = [], []
+    original_bind = agent.tool_model.bind_tools
+    original_invoke = agent.tool_model.ainvoke
+
+    def bind(tools, **options):
+        tool_choices.append(options["tool_choice"])
+        return original_bind(tools, **options)
+
+    async def choose(messages, **options):
+        requests.append(messages)
+        if len(requests) == 1:
+            return await original_invoke(messages, **options)
+        if len(requests) == 3 and repair == "tool-call":
+            return AIMessage(content="", tool_calls=[dict(id="forbidden", name="knowledge_search",
+                args=dict(query="must-not-run", top_k=1))], response_metadata={"finish_reason": "tool_calls"})
+        data = dict(status="COMPLETED", findings=[], unresolved_questions=[], stop_reason="完成")
+        if len(requests) == 2 or repair == "extra-field":
+            data["unexpected_field"] = "model supplied value"
+        return AIMessage(content=json.dumps(data), response_metadata={"finish_reason": "stop"})
+
+    agent.tool_model.bind_tools = bind
+    agent.tool_model.ainvoke = choose
+
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            runtime, _ = await seed(sessions)
+            invocation = InvestigationInvocation(runtime=runtime)
+            await runner.ainvoke(context=invocation)
+            await runner.ainvoke(context=invocation)
+            async with sessions() as session:
+                row = await session.scalar(select(ResultRow).join(OperationRow,
+                    ResultRow.operation_key == OperationRow.operation_key).where(OperationRow.operation_type == "AGENT_RESULT"))
+                outcome = ledger.read_artifact(row).task_result
+                assert outcome.status == ("COMPLETED" if repair == "valid" else "FAILED")
+                assert outcome.stop_reason == {"valid": "完成", "extra-field": "INVALID_MODEL_RESULT",
+                    "tool-call": "INVALID_MODEL_TOOL_CALL"}[repair]
+                assert outcome.tool_calls == 1
+            assert tool_choices == ["auto", "auto", "none"]
+            assert len(requests) == 3
+            assert any("extra_forbidden" in message.content and "model supplied value" not in message.content
+                for message in requests[-1])
+
     asyncio.run(scenario())
 
 
@@ -486,8 +538,9 @@ def test_task_skill_references_are_frozen_deduplicated_and_sent_only_to_matching
     original_model = agent.tool_model.ainvoke
     seen = []
     async def model(messages, **options):
-        # 当前任务放在本次输入末尾；中间可能已有本任务的模型/工具历史。
-        payload = json.loads(messages[-1].content)
+        # 首次执行的任务在工具交互之前。
+        payload = json.loads(messages[1].content)
+        assert "available_skills" not in payload
         methods = payload["methods_not_evidence"]
         names = [item["name"] for item in methods]
         assert len(names) == len(set(names))
@@ -681,4 +734,228 @@ def test_definition_known_failure_is_committed_without_uncertain_attempt(databas
             assert len(requests) == 2 and calls == ["list_metric_definitions"]
             async with sessions() as session:
                 assert not list(await session.scalars(select(AttemptRow).where(AttemptRow.status.in_(("STARTED","UNCERTAIN")))))
+    asyncio.run(scenario())
+
+@pytest.mark.parametrize("mode", ["success", "interrupt", "partial_failure", "invalid"])
+def test_parallel_knowledge_batch_preserves_order_and_reuses_commits(database, monkeypatch, mode):
+    from risk_platform.execution import knowledge
+    from risk_platform.workflow import phase_execution
+    from workflow_runner_support import ProcessLost
+
+    agent = Planner()
+    agent.definitions = {name: d for name, d in agent.definitions.items() if "knowledge_search" in d.tools}
+    retrieval(monkeypatch, agent)
+    original_search = knowledge.retrieve_dense_children
+    original_phase = phase_execution.tool_phase
+    entered = []
+    release_a = asyncio.Event()
+
+    class BatchModel(Model):
+        async def ainvoke(self, messages, **kwargs):
+            replies = [message for message in messages if message.type == "tool"]
+            self.requests += 1
+            if not replies:
+                return AIMessage(content="", tool_calls=[
+                    dict(id=key, name="knowledge_search", args={"query": key, "top_k": 0 if mode == "invalid" and key == "B" else 1})
+                    for key in ("A", "B")], response_metadata={"finish_reason": "tool_calls"})
+            assert [message.tool_call_id for message in replies] == ["A", "B"]
+            bodies = [json.loads(reply.content) for reply in replies]
+            if mode == "partial_failure":
+                assert [body["status"] for body in bodies] == ["SUCCEEDED", "FAILED"]
+            if mode == "invalid":
+                assert all(body["executed"] is False for body in bodies)
+            return AIMessage(content=json.dumps(dict(status="COMPLETED", findings=[],
+                unresolved_questions=[], stop_reason="done")), response_metadata={"finish_reason": "stop"})
+
+    async def search(request, **kwargs):
+        entered.append(request.query)
+        if request.query == "A":
+            await asyncio.wait_for(release_a.wait(), timeout=5)
+        if mode == "partial_failure" and request.query == "B":
+            raise ConnectionError("test dependency failure")
+        return await original_search(request, **kwargs)
+
+    async def phase(*args, **kwargs):
+        if kwargs["step_id"] == "tool-0-1":
+            result = await original_phase(*args, **kwargs)
+            release_a.set()
+            if mode == "interrupt" and entered.count("B") == 1 and not getattr(phase, "interrupted", False):
+                phase.interrupted = True
+                raise ProcessLost()
+            return result
+        return await original_phase(*args, **kwargs)
+
+    agent.tool_model = BatchModel()
+    monkeypatch.setattr(knowledge, "retrieve_dense_children", search)
+    monkeypatch.setattr(phase_execution, "tool_phase", phase)
+
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            runtime, _ = await seed(sessions)
+            invocation = InvestigationInvocation(runtime=runtime)
+            if mode == "interrupt":
+                with pytest.raises(ProcessLost):
+                    await runner.ainvoke(context=invocation)
+            result = await runner.ainvoke(context=invocation)
+            assert result["round_complete"]
+            assert sorted(entered) == ([] if mode == "invalid" else ["A", "B"])
+            assert agent.tool_model.requests == 2
+            if mode == "success":
+                from risk_platform.entrypoints import EntryServices
+                services = EntryServices(sessions=sessions, runner=runner, chat_agent=None,
+                    tools_for=lambda *_: runtime.tools, authorize_resource=lambda *_: True,
+                    authorize_conversation=lambda *_: True)
+                material = await services.delegation_material("A", "I", "investigate", "COMPLETED")
+                async with sessions() as session:
+                    batch_result_ids = set(await session.scalars(select(ResultRow.result_id)
+                        .join(OperationRow, ResultRow.operation_key == OperationRow.operation_key)
+                        .where(OperationRow.step_id.in_(("tool-0-0", "tool-0-1")))))
+                assert len(batch_result_ids) == 2
+                assert batch_result_ids <= set(material.result_ids)
+            async with sessions() as session:
+                steps = set(await session.scalars(select(OperationRow.step_id)
+                    .where(OperationRow.operation_type == "TOOL_EXECUTION")))
+                assert steps == (set() if mode == "invalid" else {"tool-0-0", "tool-0-1"})
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["success", "partial_failure", "cancel_waiting"])
+def test_two_agents_share_investigation_tool_slots(database, monkeypatch, mode):
+    from contextlib import asynccontextmanager
+    from risk_platform.execution import knowledge
+    from risk_platform.workflow.tool_slots import ToolSlots
+
+    class GapPlanner(Planner):
+        def observe_round(self, *args, **options):
+            from risk_platform.execution.agent_contracts import AgentResult
+            results = [AgentResult.model_validate(row) for row in options["agent_results"]]
+            gaps = [f"{r.task_id}: {r.status}" for r in results if r.status in ("PARTIAL", "CANCELLED")]
+            return ObservationDraft(findings=(), unresolved_questions=gaps, action="STOP", stop_reason="done")
+
+    agent = GapPlanner()
+    agent.definitions = {name: definition(name, ("knowledge_search",)) for name in ("first", "second")}
+    retrieval(monkeypatch, agent)
+    monkeypatch.setenv("RISK_INVESTIGATION_TOOL_CONCURRENCY", "2")
+    original_search = knowledge.retrieve_dense_children
+    original_acquire = ToolSlots.acquire
+    submitted = []
+    admissions = []
+    all_submitted = asyncio.Event()
+    first_in_flight = asyncio.Event()
+    cancellation_committed = asyncio.Event()
+    search_queries = []
+    peak = 0
+    active = 0
+
+    @asynccontextmanager
+    async def acquire(slots, agent_id, **options):
+        submitted.append(agent_id)
+        if len(submitted) == 4:
+            all_submitted.set()
+        async with original_acquire(slots, agent_id, **options):
+            admissions.append(agent_id)
+            yield
+
+    class BatchModel(Model):
+        async def ainvoke(self, messages, **options):
+            replies = [m for m in messages if m.type == "tool"]
+            if not replies:
+                task = json.loads(messages[1].content)["task"]
+                if task.endswith("second"):
+                    await asyncio.wait_for(first_in_flight.wait(), 5)
+                return AIMessage(content="", tool_calls=[
+                    dict(id=f"call-{i}", name="knowledge_search", args=dict(query=f"{i} {task}", top_k=1))
+                    for i in range(2)], response_metadata={"finish_reason": "tool_calls"})
+            assert [reply.tool_call_id for reply in replies] == ["call-0", "call-1"]
+            failed = any(json.loads(reply.content)["status"] == "FAILED" for reply in replies)
+            return AIMessage(content=json.dumps(dict(status="PARTIAL" if failed else "COMPLETED", findings=[],
+                unresolved_questions=["Missing search result"] if failed else [], stop_reason="done")), response_metadata={"finish_reason": "stop"})
+
+    async def search(request, **options):
+        nonlocal active, peak
+        search_queries.append(request.query)
+        active += 1
+        peak = max(peak, active)
+        try:
+            if active == 2:
+                first_in_flight.set()
+            if mode == "cancel_waiting":
+                await asyncio.wait_for(cancellation_committed.wait(), 5)
+            await asyncio.wait_for(all_submitted.wait(), 5)
+            if mode == "partial_failure" and request.query.startswith("1 ") and request.query.endswith("second"):
+                raise ConnectionError("Test search failure")
+            return await original_search(request, **options)
+        finally:
+            active -= 1
+
+    agent.tool_model = BatchModel()
+    monkeypatch.setattr(ToolSlots, "acquire", acquire)
+    monkeypatch.setattr(knowledge, "retrieve_dense_children", search)
+
+    if mode == "partial_failure":
+        from risk_platform.workflow import graph
+        from workflow_runner_support import ProcessLost
+
+        original_execution = graph.task_execution
+        interrupted = False
+
+        async def stop_before_checkpoint(*args, **kwargs):
+            nonlocal interrupted
+            result = await original_execution(*args, **kwargs)
+            if not interrupted:
+                interrupted = True
+                raise ProcessLost("Tasks committed; graph checkpoint not stored")
+            return result
+
+        monkeypatch.setattr(graph, "task_execution", stop_before_checkpoint)
+
+    async def scenario():
+        async with resources(database, agent, setup=True) as (sessions, _, runner):
+            runtime, _ = await seed(sessions)
+            invocation = InvestigationInvocation(runtime=runtime)
+            if mode == "cancel_waiting":
+                from risk_platform.workflow.persistence.models import AcceptedPlanRow
+                from risk_platform.workflow.task_control import decide
+                run = asyncio.create_task(runner.ainvoke(context=invocation))
+                try:
+                    await asyncio.wait_for(all_submitted.wait(), 5)
+                    async with sessions() as session:
+                        plan_id = await session.scalar(select(AcceptedPlanRow.plan_id))
+                    await decide(sessions, runtime, plan_id, "second", kind="CANCEL", reason="Test queued cancellation")
+                finally:
+                    cancellation_committed.set()
+                    output = await run
+            else:
+                if mode == "partial_failure":
+                    with pytest.raises(ProcessLost):
+                        await runner.ainvoke(context=invocation)
+                    committed_queries = list(search_queries)
+                output = await runner.ainvoke(context=invocation)
+                if mode == "partial_failure":
+                    assert len(committed_queries) == 4 and search_queries == committed_queries
+            assert output["round_complete"] and peak == 2
+            states = {task.task_id: task.status for task in output["investigation_plan"].tasks}
+            expected = {"success": "COMPLETED", "partial_failure": "PARTIAL", "cancel_waiting": "CANCELLED"}
+            assert states == {"first": "COMPLETED", "second": expected[mode]}
+            if mode != "cancel_waiting":
+                assert len(admissions) == 4 and admissions[2] != admissions[1]
+            results = output["task_execution_results"]
+            assert len(results) == (2 if mode == "cancel_waiting" else 4)
+            assert all(r.status == "SUCCEEDED" for r in results if r.task_id == "first")
+            if mode == "partial_failure":
+                assert sorted(r.status for r in results if r.task_id == "second") == ["FAILED", "SUCCEEDED"]
+            if mode == "cancel_waiting":
+                assert all(q.endswith("first") for q in search_queries)
+            from risk_platform.entrypoints import EntryServices
+            services = EntryServices(sessions=sessions, runner=runner, chat_agent=None,
+                tools_for=lambda *_: runtime.tools, authorize_resource=lambda *_: True,
+                authorize_conversation=lambda *_: True)
+            report = await services.delegation_material("A", "I", "investigate", "COMPLETED")
+            gaps = [gap for item in report.observations for gap in item["observation"]["unresolved_questions"]]
+            assert gaps == ([] if mode == "success" else [f"second: {expected[mode]}"])
+            original_queries = list(search_queries)
+            assert await runner.ainvoke(context=invocation) == output
+            assert search_queries == original_queries
+
     asyncio.run(scenario())

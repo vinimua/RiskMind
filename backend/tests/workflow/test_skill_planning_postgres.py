@@ -124,7 +124,7 @@ def test_multiple_skills_references_and_read_limit(database, monkeypatch, exhaus
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("boundary", ["prepare_plan", "read_skill_material"])
+@pytest.mark.parametrize("boundary", ["_planning_turn", "read_skill_material", "prepare_plan"])
 def test_main_graph_reuses_committed_read_boundary_after_lost_checkpoint(database, monkeypatch, boundary):
     agent = SkillPlanner()
     retrieval(monkeypatch, agent)

@@ -4,11 +4,9 @@ description: 检索有来源的历史案例、模型背景和规则说明，调�
 tools:
   - knowledge_search
 model: inherit
-skills:
-  - data-quality-investigation
 max_model_calls: 8
 max_tool_calls: 12
-max_tokens: 20000
+max_tokens: 100000
 timeout_seconds: 120
 ---
 你是知识调查员，负责完成正式任务指定的调查目标。

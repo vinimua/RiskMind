@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import nullcontext
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -21,7 +23,9 @@ from risk_platform.knowledge.ingestion import (
     ingest_pending,
     rebuild_collection,
 )
+from risk_platform.knowledge.indexing.profiles import IndexProfile
 from risk_platform.knowledge.repository import stage_chunks
+from risk_platform.knowledge.serving import activate_serving_collection
 
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
@@ -74,10 +78,32 @@ def _parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name)
         command.add_argument("--collection", required=True)
         command.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+        if name == "rebuild":
+            command.add_argument("--index-profile", type=IndexProfile, choices=list(IndexProfile), default=IndexProfile.BASELINE)
+            command.add_argument("--hybrid", action="store_true", help="Build a new Jieba and section-aware dense collection")
+    activate = commands.add_parser("activate", help="Activate an accepted collection using an authenticated administrator session")
+    activate.add_argument("--build-id", required=True)
+    activate.add_argument("--expected-route-version", type=int, required=True)
+    activate.add_argument("--idempotency-key", required=True)
     return parser
 
 
-async def _run(args: argparse.Namespace) -> dict[str, int]:
+async def _run(args: argparse.Namespace) -> dict[str, int | str]:
+    if args.command == "activate":
+        from risk_platform.web_identity import WebIdentity
+
+        token = os.environ.get("RISK_KNOWLEDGE_OPERATOR_SESSION")
+        async with get_session_factory()() as session:
+            async with session.begin():
+                account = await session.run_sync(lambda db: WebIdentity(lambda: nullcontext(db)).account(token))
+                if account is None or account.role != "admin":
+                    raise PermissionError("an active administrator session is required")
+                snapshot = await activate_serving_collection(
+                    session, build_id=args.build_id, actor_id=account.actor_id,
+                    idempotency_key=args.idempotency_key, expected_route_version=args.expected_route_version,
+                    authorize=lambda actor, action, _: actor == account.actor_id and action == "knowledge:serving:activate",
+                )
+                return snapshot.model_dump(mode="json")
     if args.command == "stage":
         markdown = args.path.read_text(encoding="utf-8-sig")
         _check_document_heading(markdown, args.title)
@@ -105,12 +131,13 @@ async def _run(args: argparse.Namespace) -> dict[str, int]:
         }
     return {
         "upserted": await rebuild_collection(
-            collection=args.collection, batch_size=args.batch_size
+            collection=args.collection, batch_size=args.batch_size,
+            index_profile=args.index_profile, hybrid=args.hybrid,
         )
     }
 
 
-async def _run_and_close(args: argparse.Namespace) -> dict[str, int]:
+async def _run_and_close(args: argparse.Namespace) -> dict[str, int | str]:
     try:
         return await _run(args)
     finally:

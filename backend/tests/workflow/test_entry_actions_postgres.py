@@ -11,7 +11,8 @@ from risk_platform.conversations.models import ChatTurnRow, EntryDecisionRow
 from risk_platform.conversations.repository import ChatConflictError
 from risk_platform.workflow.persistence.models import InvestigationRow, ResultRow
 from risk_platform.workflow.persistence import repository as ledger
-from risk_platform.conversations.delegation import DelegationRow, due
+from risk_platform.workflow.persistence.contracts import InvestigationRecord
+from risk_platform.conversations.delegation import DelegationRow, association, due
 from delegation_helpers import process
 
 class Decider:
@@ -106,6 +107,41 @@ def test_start_requires_confirmation_then_reuses_one_real_runner(database,monkey
                               "UPDATE chat_turns SET response_payload='{}'"]:
                 with pytest.raises(DBAPIError):
                     async with sessions.begin() as session: await session.execute(text(statement))
+    asyncio.run(scenario())
+
+
+def test_followup_passes_original_user_claims_into_confirmed_case(database):
+    async def scenario():
+        async with resources(database, Planner(), setup=True) as (sessions, _, runner):
+            decider = Decider(ChatDraft(answer="This content came from the assistant."))
+            app = service(sessions, runner, decider)
+            original = "Did M have 6,440 immature samples from 2026-10-01 to 2026-11-01?"
+            first = await app.prepare_entry(ChatRequest(request_id="first", message=original), actor="A")
+            decider.result = ToolInvocation(call_id="referenced", name="start_investigation",
+                arguments={"model_id": "M", "source_turn_number": 1})
+            message = "Start an investigation and verify the number I just mentioned."
+            followup = ChatRequest(request_id="followup", conversation_id=first.conversation_id, model_id="M",
+                message=message)
+            pending = await app.prepare_entry(followup, actor="A")
+            assert pending.status == "PENDING_CONFIRMATION"
+            assert pending.decision.arguments.source_turn_number == 1
+            assert await count_cases(sessions) == 0
+            result = await app.confirm_chat(pending.turn_id, confirmation(pending), actor="A")
+            async with sessions() as session:
+                case = await session.get(InvestigationRow, result.investigation_id)
+                source = ledger._read(case, InvestigationRecord).planning_input.user_query
+                assert source.model_id == "M"
+                assert message in source.query and original in source.query
+                assert "待核实" in source.query and "came from the assistant" not in source.query
+                work = await session.scalar(select(DelegationRow).where(DelegationRow.turn_id == pending.turn_id))
+                assert (await association(session, work))[-1] == source.query
+            assert await app.confirm_chat(pending.turn_id, confirmation(pending), actor="A") == result
+
+            # The same ordinal in a new conversation points to its current turn, not the prior conversation.
+            other = await app.prepare_entry(ChatRequest(request_id="other", model_id="M", message=message), actor="A")
+            assert other.status == "REJECTED"
+            assert await count_cases(sessions) == 1
+
     asyncio.run(scenario())
 
 

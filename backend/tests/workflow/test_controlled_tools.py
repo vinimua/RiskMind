@@ -246,7 +246,7 @@ def test_report_export_uses_committed_observation_and_download_authorization(dat
             async with sessions.begin() as session:
                 await ledger.register_investigation(session, InvestigationRecord(investigation_id="I", created_by="A", planning_input=source))
                 await ledger.register_round(session, RoundRecord(investigation_id="I", round_id="R", round_number=1))
-                await ledger.accept_plan(session, AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
+                await ledger.accept_plan(session, AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1,
                     plan=InvestigationPlan(goal="Investigate", tasks=[InvestigationTask(task_id="T0", objective="Read background", expected_result="Clues", agent_name="knowledge", agent_definition=knowledge_definition())])))
             trusted = await context(sessions, permission=lambda a, op, r: permissions.get(op, True))
             trusted = replace(trusted, tools=(*trusted.tools, ReportExportTool(actor_id="A", model_id="M", directory=tmp_path)))

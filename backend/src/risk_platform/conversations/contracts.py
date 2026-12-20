@@ -1,6 +1,6 @@
 """聊天入口的业务参数；操作者和权限不由请求体或模型提供。"""
 from typing import Literal, Self
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 from risk_platform.memory.contracts import Identity, NonBlank, MemoryContract
 
 
@@ -59,8 +59,17 @@ class ProgressReadArguments(MemoryContract):
 
 
 class StartInvestigationArguments(MemoryContract):
-    """只提出目标模型；问题原文、案件身份和确认事实均由服务器提供。"""
+    """提出目标模型及本次明确引用的历史用户轮次。原文由服务器取得。"""
     model_id: Identity
+    source_turn_number: int | None = Field(default=None, ge=1, strict=True,
+        description="用户要求调查此前明确提到的事实时，填写那条用户消息的 turn_number。")
+
+    @model_serializer(mode="wrap")
+    def preserve_saved_arguments(self, serialize):
+        arguments = serialize(self)
+        if self.source_turn_number is None:
+            arguments.pop("source_turn_number", None)
+        return arguments
 
 
 class ToolInvocation(MemoryContract):

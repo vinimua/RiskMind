@@ -6,7 +6,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from pymilvus import DataType, Function, FunctionType, MilvusClient
+from pymilvus import AnnSearchRequest, DataType, Function, FunctionType, MilvusClient, RRFRanker
 
 from risk_platform.knowledge.contracts import KnowledgeFilters
 from risk_platform.knowledge.embeddings import EMBEDDING_DIMENSION
@@ -17,6 +17,7 @@ DEFAULT_MILVUS_URI = "http://localhost:19530"
 ACTIVE_COLLECTION_ALIAS = "riskmind_knowledge_active"
 
 CONTENT_ANALYZER = {"tokenizer": "icu", "filter": ["lowercase"]}
+HYBRID_CONTENT_ANALYZER = {"tokenizer": "jieba", "filter": ["lowercase"]}
 DENSE_SEARCH_EF = 64
 
 OUTPUT_FIELDS = [
@@ -65,24 +66,33 @@ def validate_collection_for_profile(
     client: MilvusClient,
     collection: str,
     index_profile: IndexProfile,
-) -> None:
+) -> bool | None:
     """Read-only compatibility check; never create, load or modify a collection."""
     profile = IndexProfile(index_profile)
     if not client.has_collection(collection):
-        return
-    _validate_collection_description(client.describe_collection(collection), collection, profile)
+        return None
+    return _validate_collection_description(client.describe_collection(collection), collection, profile)
 
 
 def _validate_collection_description(
     description: dict[str, Any], collection: str, profile: IndexProfile,
-) -> None:
+) -> bool:
     if description["collection_name"] != collection:
         raise ValueError("index writes require a physical collection, not an alias")
     owner = description.get("description", "")
+    if owner == f"riskmind:index-profile:{profile.value}:hybrid-v1":
+        fields = {field["name"]: field.get("params", {}) for field in description.get("fields", ())}
+        analyzer = fields.get("content", {}).get("analyzer_params")
+        if isinstance(analyzer, str):
+            analyzer = json.loads(analyzer)
+        if analyzer != HYBRID_CONTENT_ANALYZER:
+            raise ValueError("hybrid collection analyzer differs from its declared materialization")
+        return True
     if owner != f"riskmind:index-profile:{profile.value}" and not (
         not owner.startswith("riskmind:index-profile:") and profile == IndexProfile.BASELINE
     ):
         raise ValueError("Milvus collection has another or unknown index profile")
+    return False
 
 
 def ensure_collection(
@@ -90,23 +100,28 @@ def ensure_collection(
     collection: str,
     *,
     index_profile: IndexProfile | None = None,
+    hybrid: bool = False,
 ) -> None:
     """Create the frozen schema if absent; otherwise load without migration."""
 
+    if hybrid and index_profile is None:
+        raise ValueError("hybrid materialization requires an index profile")
     if index_profile is None and client is _CLIENT and collection in _ENSURED_COLLECTIONS:
         return
 
     if client.has_collection(collection):
         if index_profile is not None:
             # Recheck at write time as well as before the PostgreSQL binding.
-            _validate_collection_description(
+            actual_hybrid = _validate_collection_description(
                 client.describe_collection(collection), collection, IndexProfile(index_profile),
             )
+            if actual_hybrid != hybrid:
+                raise ValueError("cannot change search materialization in an existing collection")
         client.load_collection(collection)
     else:
         schema = client.create_schema(
             auto_id=False, enable_dynamic_field=False,
-            **({"description": f"riskmind:index-profile:{index_profile.value}"}
+            **({"description": f"riskmind:index-profile:{index_profile.value}" + (":hybrid-v1" if hybrid else "")}
                if index_profile is not None else {}),
         )
         schema.add_field(
@@ -125,7 +140,7 @@ def ensure_collection(
             DataType.VARCHAR,
             max_length=16384,
             enable_analyzer=True,
-            analyzer_params=CONTENT_ANALYZER,
+            analyzer_params=HYBRID_CONTENT_ANALYZER if hybrid else CONTENT_ANALYZER,
         )
         schema.add_field(
             "model_id",
@@ -223,6 +238,37 @@ def dense_search(
         },
         filter=_filter_expression(filters),
     )
+    return _search_hits(results)
+
+
+def hybrid_search(client: MilvusClient, query: str, vector: list[float], top_k: int, *,
+                  candidate_k: int, filters: KnowledgeFilters, collection: str) -> list[dict[str, Any]]:
+    """Fuse dense and BM25 rankings inside the same physical collection."""
+    if not query.strip() or len(vector) != EMBEDDING_DIMENSION or not 0 < top_k <= candidate_k:
+        raise ValueError("invalid hybrid search inputs")
+    expression = _filter_expression(filters)
+    requests = [
+        AnnSearchRequest([vector], "dense_vector",
+                         {"metric_type": "COSINE", "params": {"ef": max(DENSE_SEARCH_EF, candidate_k)}},
+                         candidate_k, expr=expression),
+        AnnSearchRequest([query], "sparse_vector", {"metric_type": "BM25"},
+                         candidate_k, expr=expression),
+    ]
+    return _search_hits(client.hybrid_search(
+        collection, requests, RRFRanker(k=60), limit=top_k, output_fields=OUTPUT_FIELDS))
+
+
+def bm25_search(client: MilvusClient, query: str, top_k: int, *,
+                filters: KnowledgeFilters, collection: str) -> list[dict[str, Any]]:
+    """Read the sparse ranking independently for offline retrieval diagnosis."""
+    return _search_hits(client.search(
+        collection, data=[query], anns_field="sparse_vector", limit=top_k,
+        output_fields=OUTPUT_FIELDS, search_params={"metric_type": "BM25"},
+        filter=_filter_expression(filters),
+    ))
+
+
+def _search_hits(results) -> list[dict[str, Any]]:
     if not results:
         return []
 

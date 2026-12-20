@@ -17,7 +17,8 @@ def test_user_continuation_instruction_reaches_planner():
         user_authorized_continuation="继续尚未完成的查询")])
     value = json.loads(messages[1]["content"])
     assert value["resumable_agents"][0]["user_authorized_continuation"] == "继续尚未完成的查询"
-    assert "必须选择" in value["task_output_rule"]
+    assert "必须选择" in messages[0]["content"]
+    assert "task_output_rule" not in value
 
 
 def test_round_allocations_cannot_exceed_server_budget():
@@ -26,8 +27,8 @@ def test_round_allocations_cannot_exceed_server_budget():
     plan = InvestigationPlan(goal="调查", tasks=[InvestigationTask(objective="查询", expected_result="结果",
         agent_name="reader", agent_definition=definition) for _ in range(2)])
     with pytest.raises(ValidationError, match="额度之和"):
-        AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1, plan=plan, token_budget=39999)
-    accepted = AcceptedPlan(investigation_id="I", round_id="R", plan_id="P", plan_version=1,
+        AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1, plan=plan, token_budget=39999)
+    accepted = AcceptedPlan(schema_version=5, investigation_id="I", round_id="R", plan_id="P", plan_version=1,
         plan=plan, token_budget=40000)
     assert accepted.task_concurrency == 2
     assert "subagent_budget" not in json.loads(canonical_json(accepted))
